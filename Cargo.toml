@@ -35,8 +35,10 @@ sha2 = "0.10"
 hmac = "0.12"
 uuid = { version = "1", features = ["v4", "serde"] }
 
-# Network
-rustls = "0.23"
+# Network / TLS
+rustls = { version = "0.23", features = ["ring"] }
+tokio-rustls = "0.26"
+rustls-pki-types = "1"
 
 # Random
 getrandom = "0.3"

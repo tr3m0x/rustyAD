@@ -1,7 +1,11 @@
 /// Raw async LDAP client with NTLM SASL authentication and session encryption.
 use std::collections::HashMap;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
 use tracing::{debug, trace};
 
 use super::ber::*;
@@ -10,6 +14,53 @@ use super::ntlm::{
     build_authenticate, build_negotiate, parse_challenge,
     spnego_unwrap_response, spnego_wrap_authenticate, spnego_wrap_negotiate,
 };
+
+// ── Async stream abstraction (plain TCP or TLS) ────────────────────
+
+enum LdapStream {
+    Plain(TcpStream),
+    Tls(TlsStream<TcpStream>),
+}
+
+impl AsyncRead for LdapStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            LdapStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            LdapStream::Tls(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for LdapStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            LdapStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            LdapStream::Tls(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            LdapStream::Plain(s) => Pin::new(s).poll_flush(cx),
+            LdapStream::Tls(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            LdapStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            LdapStream::Tls(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
 
 // ── LDAP constants ──────────────────────────────────────────────────
 
@@ -90,10 +141,11 @@ pub enum ModOp {
 // ── Raw LDAP client ─────────────────────────────────────────────────
 
 pub struct RawLdapClient {
-    stream: TcpStream,
+    stream: LdapStream,
     msg_id: i32,
     ntlm_security: Option<NtlmSessionSecurity>,
     read_buf: Vec<u8>,
+    tls: bool,
 }
 
 impl RawLdapClient {
@@ -104,10 +156,44 @@ impl RawLdapClient {
             .await
             .map_err(|e| format!("TCP connect failed: {}", e))?;
         Ok(Self {
-            stream,
+            stream: LdapStream::Plain(stream),
             msg_id: 0,
             ntlm_security: None,
             read_buf: Vec::with_capacity(8192),
+            tls: false,
+        })
+    }
+
+    pub async fn connect_tls(host: &str, port: u16, server_name: &str) -> Result<Self, String> {
+        let addr = format!("{}:{}", host, port);
+        debug!("Raw LDAPS connecting to {} (TLS, server={})", addr, server_name);
+        let tcp = TcpStream::connect(&addr)
+            .await
+            .map_err(|e| format!("TCP connect failed: {}", e))?;
+
+        // Accept any certificate — pentesting tools must work against
+        // DCs with self-signed or internal-CA certs.
+        let config = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+            .with_no_client_auth();
+
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let sni = rustls_pki_types::ServerName::try_from(server_name.to_string())
+            .map_err(|e| format!("Invalid server name '{}': {}", server_name, e))?;
+
+        let tls_stream = connector
+            .connect(sni, tcp)
+            .await
+            .map_err(|e| format!("TLS handshake failed: {}", e))?;
+
+        debug!("TLS handshake successful");
+        Ok(Self {
+            stream: LdapStream::Tls(tls_stream),
+            msg_id: 0,
+            ntlm_security: None,
+            read_buf: Vec::with_capacity(8192),
+            tls: true,
         })
     }
 
@@ -670,7 +756,50 @@ impl RawLdapClient {
     }
 
     pub fn is_sealed(&self) -> bool {
-        self.ntlm_security.is_some()
+        self.ntlm_security.is_some() || self.tls
+    }
+}
+
+// ── TLS certificate verifier that accepts anything ─────────────────
+// Pentesting tools must connect to DCs with self-signed or internal-CA certs.
+
+#[derive(Debug)]
+struct AcceptAnyCert;
+
+impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls_pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls_pki_types::CertificateDer<'_>],
+        _server_name: &rustls_pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls_pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls_pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls_pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::CryptoProvider::get_default()
+            .map(|p| p.signature_verification_algorithms.supported_schemes())
+            .unwrap_or_default()
     }
 }
 

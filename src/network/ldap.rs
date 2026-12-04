@@ -25,9 +25,16 @@ impl AdLdapClient {
         let port = conf.scheme.default_port();
         debug!("Connecting to {}:{}", conf.dc_ip, port);
 
-        let mut raw = RawLdapClient::connect(&conf.dc_ip, port)
-            .await
-            .map_err(|e| RustyAdError::Connection(e))?;
+        let mut raw = if conf.scheme.is_tls() {
+            let sni = if conf.host.is_empty() { &conf.dc_ip } else { &conf.host };
+            RawLdapClient::connect_tls(&conf.dc_ip, port, sni)
+                .await
+                .map_err(|e| RustyAdError::Connection(e))?
+        } else {
+            RawLdapClient::connect(&conf.dc_ip, port)
+                .await
+                .map_err(|e| RustyAdError::Connection(e))?
+        };
 
         // Bind
         Self::bind(&mut raw, conf).await?;
@@ -126,9 +133,16 @@ impl AdLdapClient {
         // Fallback: reconnect and try simple bind
         // (NTLM failure may have left the connection in a bad state)
         let port = conf.scheme.default_port();
-        *raw = RawLdapClient::connect(&conf.dc_ip, port)
-            .await
-            .map_err(|e| RustyAdError::Connection(e))?;
+        *raw = if conf.scheme.is_tls() {
+            let sni = if conf.host.is_empty() { &conf.dc_ip } else { &conf.host };
+            RawLdapClient::connect_tls(&conf.dc_ip, port, sni)
+                .await
+                .map_err(|e| RustyAdError::Connection(e))?
+        } else {
+            RawLdapClient::connect(&conf.dc_ip, port)
+                .await
+                .map_err(|e| RustyAdError::Connection(e))?
+        };
 
         let bind_dn = if conf.username.contains('\\') || conf.username.contains('@') {
             conf.username.clone()
