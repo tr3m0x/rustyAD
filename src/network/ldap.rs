@@ -1,0 +1,457 @@
+use tracing::{debug, info, warn};
+
+use crate::config::Config;
+use crate::errors::{Result, RustyAdError};
+use crate::formatters::ldap_types::SecurityDescriptor;
+use crate::network::ber;
+
+use super::raw_ldap::{LdapControl, LdapScope, ModOp, RawLdapClient, RawSearchEntry};
+
+/// AD-aware LDAP client built on our raw LDAP implementation.
+/// Supports both simple bind and NTLM SASL bind with encryption.
+pub struct AdLdapClient {
+    raw: RawLdapClient,
+    active: bool,
+
+    pub domain_nc: String,
+    pub config_nc: String,
+    pub schema_nc: String,
+    pub app_ncs: Vec<String>,
+    pub domain_name: String,
+}
+
+impl AdLdapClient {
+    pub async fn connect(conf: &Config) -> Result<Self> {
+        let port = conf.scheme.default_port();
+        debug!("Connecting to {}:{}", conf.dc_ip, port);
+
+        let mut raw = RawLdapClient::connect(&conf.dc_ip, port)
+            .await
+            .map_err(|e| RustyAdError::Connection(e))?;
+
+        // Bind
+        Self::bind(&mut raw, conf).await?;
+        debug!("Bind successful (sealed={})", raw.is_sealed());
+
+        // Read RootDSE
+        let entries = raw
+            .search(
+                "",
+                LdapScope::Base,
+                "(objectClass=*)",
+                &[
+                    "defaultNamingContext",
+                    "configurationNamingContext",
+                    "schemaNamingContext",
+                    "namingContexts",
+                    "dnsHostName",
+                ],
+                None,
+            )
+            .await
+            .map_err(|e| RustyAdError::Connection(e))?;
+
+        let root_dse = entries
+            .into_iter()
+            .next()
+            .ok_or_else(|| RustyAdError::Connection("Failed to read RootDSE".into()))?;
+
+        let domain_nc = first_attr(&root_dse, "defaultNamingContext")
+            .ok_or_else(|| RustyAdError::Connection("No defaultNamingContext".into()))?;
+        let config_nc = first_attr(&root_dse, "configurationNamingContext")
+            .ok_or_else(|| RustyAdError::Connection("No configurationNamingContext".into()))?;
+        let schema_nc = first_attr(&root_dse, "schemaNamingContext")
+            .ok_or_else(|| RustyAdError::Connection("No schemaNamingContext".into()))?;
+
+        let all_ncs: Vec<String> = root_dse
+            .attrs
+            .get("namingContexts")
+            .cloned()
+            .unwrap_or_default();
+
+        let app_ncs = all_ncs
+            .into_iter()
+            .filter(|nc| nc != &domain_nc && nc != &config_nc && nc != &schema_nc)
+            .collect();
+
+        let domain_name = dn_to_domain(&domain_nc);
+        info!("Connected to {} (domain: {})", conf.host, domain_name);
+
+        Ok(Self {
+            raw,
+            active: true,
+            domain_nc,
+            config_nc,
+            schema_nc,
+            app_ncs,
+            domain_name,
+        })
+    }
+
+    async fn bind(raw: &mut RawLdapClient, conf: &Config) -> Result<()> {
+        let use_ntlm = !conf.nthash.is_empty()
+            || (!conf.username.is_empty() && !conf.password.is_empty());
+
+        if conf.username.is_empty() && conf.password.is_empty() {
+            debug!("Anonymous bind");
+            raw.simple_bind("", "")
+                .await
+                .map_err(|e| RustyAdError::Auth(e))?;
+            return Ok(());
+        }
+
+        if !conf.nthash.is_empty() {
+            // Pass-the-hash: NTLM SASL bind with NT hash
+            let hash_bytes = hex::decode(&conf.nthash)
+                .map_err(|e| RustyAdError::Auth(format!("Invalid NT hash: {}", e)))?;
+            debug!("NTLM pass-the-hash bind as {}\\{}", conf.domain, conf.username);
+            raw.ntlm_bind(&conf.domain, &conf.username, "", Some(&hash_bytes))
+                .await
+                .map_err(|e| RustyAdError::Auth(e))?;
+            return Ok(());
+        }
+
+        // Try NTLM SASL first (gives us encryption for unicodePwd etc.)
+        debug!("NTLM SASL bind as {}\\{}", conf.domain, conf.username);
+        match raw
+            .ntlm_bind(&conf.domain, &conf.username, &conf.password, None)
+            .await
+        {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                debug!("NTLM SASL bind failed: {} — falling back to simple bind", e);
+            }
+        }
+
+        // Fallback: reconnect and try simple bind
+        // (NTLM failure may have left the connection in a bad state)
+        let port = conf.scheme.default_port();
+        *raw = RawLdapClient::connect(&conf.dc_ip, port)
+            .await
+            .map_err(|e| RustyAdError::Connection(e))?;
+
+        let bind_dn = if conf.username.contains('\\') || conf.username.contains('@') {
+            conf.username.clone()
+        } else if !conf.domain.is_empty() {
+            format!("{}\\{}", conf.domain, conf.username)
+        } else {
+            conf.username.clone()
+        };
+        debug!("Simple bind as {}", bind_dn);
+        raw.simple_bind(&bind_dn, &conf.password)
+            .await
+            .map_err(|e| RustyAdError::Auth(e))?;
+        Ok(())
+    }
+
+    // ── Core search ─────────────────────────────────────────────────
+
+    pub async fn dn_resolve(&mut self, identity: &str) -> Result<String> {
+        if identity.to_lowercase().contains(",dc=") {
+            return Ok(identity.to_string());
+        }
+
+        let filter = if identity.to_lowercase().starts_with("s-1-") {
+            format!("(objectSid={})", identity)
+        } else if identity.starts_with('{') {
+            format!("(name={})", identity)
+        } else if identity.contains('@') {
+            format!("(userPrincipalName={})", identity)
+        } else {
+            format!("(sAMAccountName={})", identity)
+        };
+
+        let entries = self
+            .raw
+            .search(
+                &self.domain_nc,
+                LdapScope::Subtree,
+                &filter,
+                &["distinguishedName"],
+                None,
+            )
+            .await
+            .map_err(|e| RustyAdError::Generic(e))?;
+
+        let mut dn = None;
+        for entry in &entries {
+            if dn.is_some() {
+                return Err(RustyAdError::TooManyResults {
+                    base: self.domain_nc.clone(),
+                    filter,
+                });
+            }
+            dn = first_attr(entry, "distinguishedName");
+        }
+
+        dn.ok_or_else(|| RustyAdError::NoResult {
+            base: self.domain_nc.clone(),
+            filter,
+        })
+    }
+
+    pub async fn search(
+        &mut self,
+        base: &str,
+        filter: &str,
+        scope: LdapScope,
+        attrs: Vec<&str>,
+    ) -> Result<Vec<RawSearchEntry>> {
+        self.raw
+            .search(base, scope, filter, &attrs, None)
+            .await
+            .map_err(|e| RustyAdError::Generic(e))
+    }
+
+    pub async fn search_with_controls(
+        &mut self,
+        base: &str,
+        filter: &str,
+        scope: LdapScope,
+        attrs: Vec<&str>,
+        controls: Vec<LdapControl>,
+    ) -> Result<Vec<RawSearchEntry>> {
+        self.raw
+            .search(base, scope, filter, &attrs, Some(&controls))
+            .await
+            .map_err(|e| RustyAdError::Generic(e))
+    }
+
+    // ── Modify operations ───────────────────────────────────────────
+
+    pub async fn modify_replace(
+        &mut self,
+        dn: &str,
+        attr: &str,
+        values: Vec<&str>,
+    ) -> Result<()> {
+        let bin_vals: Vec<Vec<u8>> = values.iter().map(|v| v.as_bytes().to_vec()).collect();
+        self.raw
+            .modify(dn, vec![ModOp::Replace(attr.to_string(), bin_vals)], None)
+            .await
+            .map_err(|e| RustyAdError::Modify(e))
+    }
+
+    pub async fn modify_replace_bin(
+        &mut self,
+        dn: &str,
+        attr: &str,
+        values: Vec<Vec<u8>>,
+    ) -> Result<()> {
+        self.raw
+            .modify(dn, vec![ModOp::Replace(attr.to_string(), values)], None)
+            .await
+            .map_err(|e| RustyAdError::Modify(e))
+    }
+
+    pub async fn modify_add_bin(
+        &mut self,
+        dn: &str,
+        attr: &str,
+        values: Vec<Vec<u8>>,
+    ) -> Result<()> {
+        self.raw
+            .modify(dn, vec![ModOp::Add(attr.to_string(), values)], None)
+            .await
+            .map_err(|e| RustyAdError::Modify(e))
+    }
+
+    pub async fn modify_delete_bin(
+        &mut self,
+        dn: &str,
+        attr: &str,
+        values: Vec<Vec<u8>>,
+    ) -> Result<()> {
+        self.raw
+            .modify(dn, vec![ModOp::Delete(attr.to_string(), values)], None)
+            .await
+            .map_err(|e| RustyAdError::Modify(e))
+    }
+
+    pub async fn modify_add(
+        &mut self,
+        dn: &str,
+        attr: &str,
+        values: Vec<&str>,
+    ) -> Result<()> {
+        let bin_vals: Vec<Vec<u8>> = values.iter().map(|v| v.as_bytes().to_vec()).collect();
+        self.raw
+            .modify(dn, vec![ModOp::Add(attr.to_string(), bin_vals)], None)
+            .await
+            .map_err(|e| RustyAdError::Modify(e))
+    }
+
+    pub async fn modify_delete(
+        &mut self,
+        dn: &str,
+        attr: &str,
+        values: Vec<&str>,
+    ) -> Result<()> {
+        let bin_vals: Vec<Vec<u8>> = values.iter().map(|v| v.as_bytes().to_vec()).collect();
+        self.raw
+            .modify(dn, vec![ModOp::Delete(attr.to_string(), bin_vals)], None)
+            .await
+            .map_err(|e| RustyAdError::Modify(e))
+    }
+
+    // ── Add / Delete objects ────────────────────────────────────────
+
+    pub async fn add_entry(
+        &mut self,
+        dn: &str,
+        attrs: Vec<(&str, Vec<&str>)>,
+    ) -> Result<()> {
+        let bin_attrs: Vec<(&str, Vec<&[u8]>)> = attrs
+            .iter()
+            .map(|(k, vs)| (*k, vs.iter().map(|v| v.as_bytes()).collect()))
+            .collect();
+        self.raw
+            .add(dn, &bin_attrs, None)
+            .await
+            .map_err(|e| RustyAdError::Generic(e))
+    }
+
+    pub async fn delete_entry(&mut self, dn: &str) -> Result<()> {
+        self.raw
+            .delete(dn, None)
+            .await
+            .map_err(|e| RustyAdError::Generic(e))
+    }
+
+    // ── Security Descriptor operations ─────────────────────────────
+
+    fn sd_flags_control(flags: u32) -> LdapControl {
+        // SDFlagsRequestValue ::= SEQUENCE { Flags INTEGER }
+        // OID: 1.2.840.113556.1.4.801
+        let value = ber::encode_sequence(&[ber::encode_integer(flags as i64)]);
+        LdapControl {
+            oid: "1.2.840.113556.1.4.801".to_string(),
+            critical: true,
+            value: Some(value),
+        }
+    }
+
+    pub async fn get_sd(
+        &mut self,
+        target: &str,
+        attr: &str,
+        control_flag: u32,
+    ) -> Result<SecurityDescriptor> {
+        let dn = self.dn_resolve(target).await?;
+        let control = Self::sd_flags_control(control_flag);
+        let entries = self
+            .raw
+            .search(&dn, LdapScope::Base, "(objectClass=*)", &[attr], Some(&[control]))
+            .await
+            .map_err(|e| RustyAdError::Generic(e))?;
+
+        for entry in &entries {
+            if let Some(vals) = entry.bin_attrs.get(attr) {
+                if let Some(raw) = vals.first() {
+                    let sd = SecurityDescriptor::from_bytes(raw)?;
+                    debug!(
+                        "Read SD: {} bytes, {} ACEs in DACL",
+                        raw.len(),
+                        sd.dacl.as_ref().map(|d| d.aces.len()).unwrap_or(0),
+                    );
+                    return Ok(sd);
+                }
+            }
+        }
+
+        warn!("No security descriptor returned, creating empty one");
+        Ok(SecurityDescriptor::new_empty())
+    }
+
+    pub async fn set_sd(
+        &mut self,
+        target: &str,
+        attr: &str,
+        sd: &SecurityDescriptor,
+        control_flag: u32,
+    ) -> Result<()> {
+        let dn = self.dn_resolve(target).await?;
+        let control = Self::sd_flags_control(control_flag);
+        let sd_bytes = sd.to_bytes();
+        debug!(
+            "Writing SD: {} bytes, {} ACEs in DACL",
+            sd_bytes.len(),
+            sd.dacl.as_ref().map(|d| d.aces.len()).unwrap_or(0),
+        );
+        self.raw
+            .modify(
+                &dn,
+                vec![ModOp::Replace(attr.to_string(), vec![sd_bytes])],
+                Some(&[control]),
+            )
+            .await
+            .map_err(|e| RustyAdError::Modify(e))
+    }
+
+    pub async fn resolve_sid(&mut self, identity: &str) -> Result<String> {
+        if identity.to_lowercase().starts_with("s-1-") {
+            return Ok(identity.to_string());
+        }
+        let dn = self.dn_resolve(identity).await?;
+        let entries = self
+            .raw
+            .search(&dn, LdapScope::Base, "(objectClass=*)", &["objectSid"], None)
+            .await
+            .map_err(|e| RustyAdError::Generic(e))?;
+
+        for entry in &entries {
+            if let Some(vals) = entry.bin_attrs.get("objectSid") {
+                if let Some(raw) = vals.first() {
+                    let sid = crate::formatters::ldap_types::Sid::from_bytes(raw)?;
+                    return Ok(sid.to_string());
+                }
+            }
+        }
+
+        Err(RustyAdError::NoResult {
+            base: dn,
+            filter: "objectSid".to_string(),
+        })
+    }
+
+    // ── Lifecycle ───────────────────────────────────────────────────
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn is_sealed(&self) -> bool {
+        self.raw.is_sealed()
+    }
+
+    pub async fn close(&mut self) {
+        if self.active {
+            let _ = self.raw.unbind().await;
+            self.active = false;
+        }
+    }
+}
+
+// ── Helpers ─────────────────────────────────────────────────────────
+
+fn first_attr(entry: &RawSearchEntry, name: &str) -> Option<String> {
+    entry
+        .attrs
+        .get(name)
+        .and_then(|v| v.first())
+        .cloned()
+}
+
+fn dn_to_domain(dn: &str) -> String {
+    dn.split(',')
+        .filter_map(|part| {
+            let part = part.trim();
+            if part.to_uppercase().starts_with("DC=") {
+                Some(&part[3..])
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}

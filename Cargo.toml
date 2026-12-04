@@ -1,0 +1,52 @@
+[package]
+name = "rustyad"
+version = "0.1.0"
+edition = "2024"
+description = "AD Privesc Swiss Army Knife — Rust rewrite of bloodyAD"
+license = "MIT"
+
+[dependencies]
+# CLI
+clap = { version = "4", features = ["derive"] }
+
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+
+# Error handling
+anyhow = "1"
+thiserror = "2"
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Binary parsing
+nom = "8"
+
+# Crypto & encoding
+base64 = "0.22"
+md-5 = "0.10"
+md4 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# Network
+rustls = "0.23"
+
+# Random
+getrandom = "0.3"
+
+# Misc
+bitflags = "2"
+hex = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
+
+[profile.release]
+lto = true
+strip = true
+opt-level = "z"
