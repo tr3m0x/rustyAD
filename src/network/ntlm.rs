@@ -100,7 +100,7 @@ pub fn parse_challenge(data: &[u8]) -> Result<ChallengeMessage, String> {
 
 // ── NTLMv2 computation ─────────────────────────────────────────────
 
-fn nt_hash(password: &str) -> Vec<u8> {
+pub fn nt_hash(password: &str) -> Vec<u8> {
     let utf16: Vec<u8> = password.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
     let mut hasher = Md4::new();
     hasher.update(&utf16);
@@ -213,7 +213,7 @@ pub fn build_authenticate(
     let mut exported_session_key = [0u8; 16];
     getrandom::fill(&mut exported_session_key).expect("getrandom fill");
 
-    let encrypted_random_session_key = rc4_encrypt(&session_base_key, &exported_session_key);
+    let encrypted_random_session_key = rc4_crypt(&session_base_key, &exported_session_key);
 
     // Build fields as UTF-16LE
     let domain_bytes: Vec<u8> = domain.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
@@ -298,7 +298,7 @@ pub fn build_authenticate(
 
 // ── RC4 encryption (for key exchange) ───────────────────────────────
 
-fn rc4_encrypt(key: &[u8], data: &[u8]) -> Vec<u8> {
+pub fn rc4_crypt(key: &[u8], data: &[u8]) -> Vec<u8> {
     let mut s: Vec<u8> = (0..=255).collect();
     let mut j: u8 = 0;
     for i in 0..256 {

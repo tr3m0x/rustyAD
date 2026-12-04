@@ -1,4 +1,4 @@
-/// Raw async LDAP client with NTLM SASL authentication and session encryption.
+/// Raw async LDAP client with NTLM/Kerberos SASL authentication and session encryption.
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -9,11 +9,17 @@ use tokio_rustls::client::TlsStream;
 use tracing::{debug, trace};
 
 use super::ber::*;
+use super::kerberos::gssapi::GssapiSession;
 use super::ntlm::{
     self, NtlmSessionSecurity,
     build_authenticate, build_negotiate, parse_challenge,
     spnego_unwrap_response, spnego_wrap_authenticate, spnego_wrap_negotiate,
 };
+
+enum SessionSecurity {
+    Ntlm(NtlmSessionSecurity),
+    Gssapi(GssapiSession),
+}
 
 // ── Async stream abstraction (plain TCP or TLS) ────────────────────
 
@@ -143,7 +149,7 @@ pub enum ModOp {
 pub struct RawLdapClient {
     stream: LdapStream,
     msg_id: i32,
-    ntlm_security: Option<NtlmSessionSecurity>,
+    session_security: Option<SessionSecurity>,
     read_buf: Vec<u8>,
     tls: bool,
 }
@@ -158,7 +164,7 @@ impl RawLdapClient {
         Ok(Self {
             stream: LdapStream::Plain(stream),
             msg_id: 0,
-            ntlm_security: None,
+            session_security: None,
             read_buf: Vec::with_capacity(8192),
             tls: false,
         })
@@ -191,7 +197,7 @@ impl RawLdapClient {
         Ok(Self {
             stream: LdapStream::Tls(tls_stream),
             msg_id: 0,
-            ntlm_security: None,
+            session_security: None,
             read_buf: Vec::with_capacity(8192),
             tls: true,
         })
@@ -205,32 +211,27 @@ impl RawLdapClient {
     // ── Wire protocol ───────────────────────────────────────────────
 
     async fn send_raw(&mut self, data: &[u8]) -> Result<(), String> {
-        if let Some(ref mut sec) = self.ntlm_security {
-            let sealed = sec.seal(data);
-            let len = (sealed.len() as u32).to_be_bytes();
-            self.stream
-                .write_all(&len)
-                .await
-                .map_err(|e| format!("Write SASL length: {}", e))?;
-            self.stream
-                .write_all(&sealed)
-                .await
-                .map_err(|e| format!("Write SASL data: {}", e))?;
-        } else {
-            self.stream
-                .write_all(data)
-                .await
-                .map_err(|e| format!("Write: {}", e))?;
+        match &mut self.session_security {
+            Some(SessionSecurity::Ntlm(sec)) => {
+                let sealed = sec.seal(data);
+                let len = (sealed.len() as u32).to_be_bytes();
+                self.stream.write_all(&len).await.map_err(|e| format!("Write SASL length: {}", e))?;
+                self.stream.write_all(&sealed).await.map_err(|e| format!("Write SASL data: {}", e))?;
+            }
+            Some(SessionSecurity::Gssapi(sec)) => {
+                let wrapped = sec.wrap(data);
+                self.stream.write_all(&wrapped).await.map_err(|e| format!("Write GSSAPI: {}", e))?;
+            }
+            None => {
+                self.stream.write_all(data).await.map_err(|e| format!("Write: {}", e))?;
+            }
         }
-        self.stream
-            .flush()
-            .await
-            .map_err(|e| format!("Flush: {}", e))?;
+        self.stream.flush().await.map_err(|e| format!("Flush: {}", e))?;
         Ok(())
     }
 
     async fn recv_raw(&mut self) -> Result<Vec<u8>, String> {
-        if self.ntlm_security.is_some() {
+        if self.session_security.is_some() {
             // SASL framing: 4-byte BE length + sealed data
             let mut len_buf = [0u8; 4];
             self.read_exact(&mut len_buf).await?;
@@ -240,12 +241,11 @@ impl RawLdapClient {
             }
             let mut data = vec![0u8; len];
             self.read_exact(&mut data).await?;
-            let plaintext = self
-                .ntlm_security
-                .as_mut()
-                .unwrap()
-                .unseal(&data)?;
-            Ok(plaintext)
+            match &mut self.session_security {
+                Some(SessionSecurity::Ntlm(sec)) => sec.unseal(&data),
+                Some(SessionSecurity::Gssapi(sec)) => sec.unwrap(&data),
+                None => unreachable!(),
+            }
         } else {
             self.recv_ber_message().await
         }
@@ -356,7 +356,7 @@ impl RawLdapClient {
     async fn recv_ldap(&mut self) -> Result<(i32, BerElement), String> {
         // If we have leftover data in read_buf from a previous SASL frame that
         // contained multiple LDAP messages, try parsing from that first.
-        if self.ntlm_security.is_some() && !self.read_buf.is_empty() {
+        if self.session_security.is_some() && !self.read_buf.is_empty() {
             if let Ok((envelope, consumed)) = decode_element(&self.read_buf) {
                 let remaining = self.read_buf[consumed..].to_vec();
                 self.read_buf = remaining;
@@ -514,12 +514,103 @@ impl RawLdapClient {
         let negotiated_seal = challenge.flags & ntlm::NTLMSSP_NEGOTIATE_SEAL != 0;
         if negotiated_seal {
             debug!("NTLM sealing enabled — all subsequent messages will be encrypted");
-            self.ntlm_security = Some(NtlmSessionSecurity::new(&auth_result.exported_session_key));
+            self.session_security = Some(SessionSecurity::Ntlm(NtlmSessionSecurity::new(&auth_result.exported_session_key)));
         } else {
             debug!("NTLM bind succeeded without sealing");
         }
 
         debug!("NTLM SASL bind successful");
+        Ok(())
+    }
+
+    // ── Kerberos GSSAPI SASL bind ────────────────────────────────────
+
+    pub async fn kerberos_bind(
+        &mut self,
+        service_ticket: &super::kerberos::client::ServiceTicket,
+    ) -> Result<(), String> {
+        use super::kerberos::client::build_ap_req_for_ldap;
+
+        debug!("Starting Kerberos GSSAPI SASL bind");
+
+        let seq_number = 0u32;
+        let (gss_token, subkey) = build_ap_req_for_ldap(service_ticket, seq_number)?;
+
+        // Step 1: Send AP-REQ in SASL GSSAPI bind
+        let bind_req = encode_tlv(
+            TAG_BIND_REQUEST,
+            &[
+                encode_integer(3),
+                encode_octet_string(b""),
+                encode_tlv(
+                    0xa3,
+                    &[
+                        encode_octet_string(b"GSSAPI"),
+                        encode_octet_string(&gss_token),
+                    ]
+                    .concat(),
+                ),
+            ]
+            .concat(),
+        );
+
+        let id = self.send_ldap(bind_req, None).await?;
+        let (_, resp) = self.recv_ldap().await?;
+        let (rc, _, diag, sasl_creds) = Self::parse_ldap_result(&resp)?;
+
+        if rc != LDAP_RESULT_SASL_BIND_IN_PROGRESS {
+            return Err(format!(
+                "Kerberos GSSAPI: expected SASL_BIND_IN_PROGRESS (14), got rc={} {}",
+                rc, diag
+            ));
+        }
+        debug!("Got Kerberos AP-REP (rc=14)");
+
+        // Step 2: Process AP-REP (we don't need to decrypt it for LDAP,
+        // just acknowledge the security layer negotiation)
+        // Send the final SASL response: 4 bytes of security layer + max buffer size
+        let mut sec_layer = Vec::new();
+        // Security layer: confidentiality (4) + integrity (2) + no-protection (1) = 7
+        // But we want confidentiality, so set bit 2 (0x04)
+        sec_layer.push(0x04); // confidentiality
+        // Max buffer size: 0x00FFFFFF (16MB) in 3 bytes big-endian
+        sec_layer.push(0x00);
+        sec_layer.push(0xFF);
+        sec_layer.push(0xFF);
+
+        let bind_req2 = encode_tlv(
+            TAG_BIND_REQUEST,
+            &[
+                encode_integer(3),
+                encode_octet_string(b""),
+                encode_tlv(
+                    0xa3,
+                    &[
+                        encode_octet_string(b"GSSAPI"),
+                        encode_octet_string(&sec_layer),
+                    ]
+                    .concat(),
+                ),
+            ]
+            .concat(),
+        );
+
+        let msg = Self::build_ldap_message_with_id(id, bind_req2);
+        self.send_raw(&msg).await?;
+        let (_, resp2) = self.recv_ldap().await?;
+        let (rc2, _, diag2, _) = Self::parse_ldap_result(&resp2)?;
+
+        if rc2 != 0 {
+            return Err(format!("Kerberos GSSAPI bind failed: rc={} {}", rc2, diag2));
+        }
+
+        // Set up GSSAPI session encryption
+        debug!("Kerberos GSSAPI sealing enabled — all subsequent messages will be encrypted");
+        self.session_security = Some(SessionSecurity::Gssapi(
+            GssapiSession::new(subkey, seq_number),
+        ));
+
+        debug!("Kerberos GSSAPI SASL bind successful");
         Ok(())
     }
 
@@ -756,7 +847,7 @@ impl RawLdapClient {
     }
 
     pub fn is_sealed(&self) -> bool {
-        self.ntlm_security.is_some() || self.tls
+        self.session_security.is_some() || self.tls
     }
 }
 

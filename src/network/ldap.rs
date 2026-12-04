@@ -96,8 +96,10 @@ impl AdLdapClient {
     }
 
     async fn bind(raw: &mut RawLdapClient, conf: &Config) -> Result<()> {
-        let use_ntlm = !conf.nthash.is_empty()
-            || (!conf.username.is_empty() && !conf.password.is_empty());
+        // Kerberos authentication
+        if conf.kerberos {
+            return Self::kerberos_bind(raw, conf).await;
+        }
 
         if conf.username.is_empty() && conf.password.is_empty() {
             debug!("Anonymous bind");
@@ -108,7 +110,6 @@ impl AdLdapClient {
         }
 
         if !conf.nthash.is_empty() {
-            // Pass-the-hash: NTLM SASL bind with NT hash
             let hash_bytes = hex::decode(&conf.nthash)
                 .map_err(|e| RustyAdError::Auth(format!("Invalid NT hash: {}", e)))?;
             debug!("NTLM pass-the-hash bind as {}\\{}", conf.domain, conf.username);
@@ -131,7 +132,6 @@ impl AdLdapClient {
         }
 
         // Fallback: reconnect and try simple bind
-        // (NTLM failure may have left the connection in a bad state)
         let port = conf.scheme.default_port();
         *raw = if conf.scheme.is_tls() {
             let sni = if conf.host.is_empty() { &conf.dc_ip } else { &conf.host };
@@ -155,6 +155,57 @@ impl AdLdapClient {
         raw.simple_bind(&bind_dn, &conf.password)
             .await
             .map_err(|e| RustyAdError::Auth(e))?;
+        Ok(())
+    }
+
+    async fn kerberos_bind(raw: &mut RawLdapClient, conf: &Config) -> Result<()> {
+        use crate::network::kerberos::{ccache, client as krb_client};
+
+        let realm = conf.domain.to_uppercase();
+        let ldap_spn = format!("ldap/{}", conf.host);
+        debug!("Kerberos auth for SPN {} (realm {})", ldap_spn, realm);
+
+        // Get TGT: either from ccache or from password via AS-REQ
+        let tgt = if let Some(ref ccache_path) = conf.ccache_path {
+            debug!("Loading TGT from ccache: {}", ccache_path);
+            let data = std::fs::read(ccache_path)
+                .map_err(|e| RustyAdError::Auth(format!("Read ccache: {}", e)))?;
+            let creds = ccache::parse_ccache(&data)
+                .map_err(|e| RustyAdError::Auth(format!("Parse ccache: {}", e)))?;
+
+            let tgt_cred = ccache::find_tgt(&creds)
+                .ok_or_else(|| RustyAdError::Auth("No TGT found in ccache".into()))?;
+            krb_client::tgt_from_ccache(tgt_cred)
+                .map_err(|e| RustyAdError::Auth(format!("TGT from ccache: {}", e)))?
+        } else if !conf.password.is_empty() {
+            debug!("Getting TGT via AS-REQ (password)");
+            krb_client::get_tgt_password(&conf.username, &conf.password, &realm, &conf.dc_ip)
+                .await
+                .map_err(|e| RustyAdError::Auth(format!("AS-REQ: {}", e)))?
+        } else if !conf.nthash.is_empty() {
+            debug!("Getting TGT via AS-REQ (RC4 pass-the-hash)");
+            // For RC4 PTH, we use the NT hash as the RC4 key directly
+            // We need to implement this path - for now, error
+            return Err(RustyAdError::Auth(
+                "Kerberos with NT hash requires ccache — use getTGT.py first".into(),
+            ));
+        } else {
+            return Err(RustyAdError::Auth(
+                "Kerberos auth needs password (-p) or ccache (-k ccache=/path)".into(),
+            ));
+        };
+
+        // Get service ticket via TGS-REQ
+        debug!("Getting service ticket for {}", ldap_spn);
+        let st = krb_client::get_service_ticket(&tgt, &ldap_spn, &conf.dc_ip)
+            .await
+            .map_err(|e| RustyAdError::Auth(format!("TGS-REQ: {}", e)))?;
+
+        // GSSAPI SASL bind
+        raw.kerberos_bind(&st)
+            .await
+            .map_err(|e| RustyAdError::Auth(format!("GSSAPI bind: {}", e)))?;
+
         Ok(())
     }
 

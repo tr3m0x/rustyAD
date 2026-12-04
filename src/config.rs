@@ -13,6 +13,7 @@ pub struct Config {
     pub lmhash: String,
     pub nthash: String,
     pub kerberos: bool,
+    pub ccache_path: Option<String>,
     pub certificate: Option<CertConfig>,
     pub dc_ip: String,
     pub dns: Option<String>,
@@ -130,6 +131,11 @@ impl Config {
             lmhash,
             nthash,
             kerberos: cli.kerberos.is_some(),
+            ccache_path: cli.kerberos.as_ref().and_then(|args| {
+                args.iter()
+                    .find_map(|a| a.strip_prefix("ccache=").map(String::from))
+                    .or_else(|| std::env::var("KRB5CCNAME").ok().map(|v| v.trim_start_matches("FILE:").to_string()))
+            }),
             certificate,
             dc_ip,
             dns: cli.dns.clone(),

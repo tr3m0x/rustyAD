@@ -1,4 +1,5 @@
 pub mod ber;
+pub mod kerberos;
 pub mod ntlm;
 pub mod raw_ldap;
 mod ldap;
