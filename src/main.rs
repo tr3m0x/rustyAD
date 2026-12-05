@@ -30,6 +30,7 @@ async fn main() -> anyhow::Result<()> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(filter)),
         )
         .with_target(false)
+        .with_writer(std::io::stderr)
         .init();
 
     let conn = connection::ConnectionHandler::from_cli(&cli)?;

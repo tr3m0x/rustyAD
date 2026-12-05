@@ -1,5 +1,5 @@
 use clap::Subcommand;
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::connection::ConnectionHandler;
 use crate::formatters::access_control;
@@ -74,7 +74,7 @@ async fn set_object(
         ldap.modify_replace(&dn, attribute, str_refs).await?;
     }
 
-    info!("{}'s {} has been updated", target, attribute);
+    println!("{}'s {} has been updated", target, attribute);
     Ok(())
 }
 
@@ -107,7 +107,7 @@ async fn set_owner(
             &sd,
             access_control::OWNER_SECURITY_INFORMATION,
         ).await?;
-        info!("Old owner {} is now replaced by {} on {}", old_str, owner, target);
+        println!("Old owner {} is now replaced by {} on {}", old_str, owner, target);
     } else {
         sd.owner_sid = Some(new_sid);
         ldap.set_sd(
@@ -116,7 +116,7 @@ async fn set_owner(
             &sd,
             access_control::OWNER_SECURITY_INFORMATION,
         ).await?;
-        info!("{} is now the owner of {}", owner, target);
+        println!("{} is now the owner of {}", owner, target);
     }
 
     Ok(())
@@ -149,6 +149,6 @@ async fn set_password(
             .await?;
     }
 
-    info!("Password changed successfully!");
+    println!("Password changed successfully!");
     Ok(())
 }

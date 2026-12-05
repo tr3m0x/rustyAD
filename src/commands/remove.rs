@@ -1,5 +1,5 @@
 use clap::Subcommand;
-use tracing::info;
+
 
 use crate::connection::ConnectionHandler;
 use crate::formatters::access_control;
@@ -83,7 +83,7 @@ pub async fn run(cmd: &RemoveCommand, conn: &mut ConnectionHandler) -> anyhow::R
         }
         RemoveCommand::Rbcd { target, service } => remove_rbcd(conn, target, service).await,
         RemoveCommand::ShadowCredentials { target, key: _ } => {
-            info!("remove shadowCredentials: {} (not yet fully implemented)", target);
+            println!("remove shadowCredentials: {} (not yet fully implemented)", target);
             anyhow::bail!("remove shadowCredentials — not yet implemented")
         }
         RemoveCommand::DnsRecord {
@@ -92,7 +92,7 @@ pub async fn run(cmd: &RemoveCommand, conn: &mut ConnectionHandler) -> anyhow::R
             dnstype,
             zone: _,
         } => {
-            info!("remove dnsRecord: {} {} (not yet fully implemented)", name, dnstype);
+            println!("remove dnsRecord: {} {} (not yet fully implemented)", name, dnstype);
             anyhow::bail!("remove dnsRecord — not yet implemented")
         }
     }
@@ -105,7 +105,7 @@ async fn remove_object(
     let ldap = conn.ldap().await?;
     let dn = ldap.dn_resolve(target).await?;
     ldap.delete_entry(&dn).await?;
-    info!("{} has been removed", target);
+    println!("{} has been removed", target);
     Ok(())
 }
 
@@ -126,7 +126,7 @@ async fn remove_group_member(
     ldap.modify_delete(&group_dn, "member", vec![&member_value])
         .await?;
 
-    info!("{} removed from {}", member, group);
+    println!("{} removed from {}", member, group);
     Ok(())
 }
 
@@ -169,7 +169,7 @@ async fn remove_uac(
     ldap.modify_replace(&dn, "userAccountControl", vec![&new_uac.to_string()])
         .await?;
 
-    info!("{:?} property flags removed from {}'s userAccountControl", flags, target);
+    println!("{:?} property flags removed from {}'s userAccountControl", flags, target);
     Ok(())
 }
 
@@ -190,7 +190,7 @@ async fn remove_dcsync(
 
     ldap.set_sd(&domain_nc, "nTSecurityDescriptor", &sd, access_control::DACL_SECURITY_INFORMATION).await?;
 
-    info!("{} can't DCSync anymore", trustee);
+    println!("{} can't DCSync anymore", trustee);
     Ok(())
 }
 
@@ -211,7 +211,7 @@ async fn remove_generic_all(
 
     ldap.set_sd(target, "nTSecurityDescriptor", &sd, access_control::DACL_SECURITY_INFORMATION).await?;
 
-    info!("{} no longer has GenericAll on {}", trustee, target);
+    println!("{} no longer has GenericAll on {}", trustee, target);
     Ok(())
 }
 
@@ -234,6 +234,6 @@ async fn remove_rbcd(
     let sd_bytes = sd.to_bytes();
     ldap.modify_replace_bin(&dn, "msDS-AllowedToActOnBehalfOfOtherIdentity", vec![sd_bytes]).await?;
 
-    info!("{} can no longer impersonate users on {} via S4U2Proxy", service, target);
+    println!("{} can no longer impersonate users on {} via S4U2Proxy", service, target);
     Ok(())
 }

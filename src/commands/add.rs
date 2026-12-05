@@ -1,5 +1,5 @@
 use clap::Subcommand;
-use tracing::info;
+
 
 use crate::connection::ConnectionHandler;
 use crate::formatters::access_control;
@@ -105,11 +105,11 @@ pub async fn run(cmd: &AddCommand, conn: &mut ConnectionHandler) -> anyhow::Resu
             zone: _,
             ttl: _,
         } => {
-            info!("add dnsRecord: {} {} {} (not yet fully implemented)", name, dnstype, data);
+            println!("add dnsRecord: {} {} {} (not yet fully implemented)", name, dnstype, data);
             anyhow::bail!("add dnsRecord requires binary DNS record building — not yet implemented")
         }
         AddCommand::ShadowCredentials { target } => {
-            info!(
+            println!(
                 "add shadowCredentials: {} (not yet fully implemented)",
                 target
             );
@@ -163,7 +163,7 @@ async fn add_computer(
     )
     .await?;
 
-    info!("{}$ created", hostname);
+    println!("{}$ created", hostname);
     Ok(())
 }
 
@@ -200,7 +200,7 @@ async fn add_user(
     )
     .await?;
 
-    info!("{} created", sam);
+    println!("{} created", sam);
     Ok(())
 }
 
@@ -221,7 +221,7 @@ async fn add_group_member(
     ldap.modify_add(&group_dn, "member", vec![&member_value])
         .await?;
 
-    info!("{} added to {}", member, group);
+    println!("{} added to {}", member, group);
     Ok(())
 }
 
@@ -259,7 +259,7 @@ async fn add_uac(
     ldap.modify_replace(&dn, "userAccountControl", vec![&new_uac.to_string()])
         .await?;
 
-    info!("{:?} property flags added to {}'s userAccountControl", flags, target);
+    println!("{:?} property flags added to {}'s userAccountControl", flags, target);
     Ok(())
 }
 
@@ -280,7 +280,7 @@ async fn add_dcsync(
 
     ldap.set_sd(&domain_nc, "nTSecurityDescriptor", &sd, access_control::DACL_SECURITY_INFORMATION).await?;
 
-    info!("{} is now able to DCSync", trustee);
+    println!("{} is now able to DCSync", trustee);
     Ok(())
 }
 
@@ -301,7 +301,7 @@ async fn add_generic_all(
 
     ldap.set_sd(target, "nTSecurityDescriptor", &sd, access_control::DACL_SECURITY_INFORMATION).await?;
 
-    info!("{} has now GenericAll on {}", trustee, target);
+    println!("{} has now GenericAll on {}", trustee, target);
     Ok(())
 }
 
@@ -325,6 +325,6 @@ async fn add_rbcd(
     let sd_bytes = sd.to_bytes();
     ldap.modify_replace_bin(&dn, "msDS-AllowedToActOnBehalfOfOtherIdentity", vec![sd_bytes]).await?;
 
-    info!("{} can now impersonate users on {} via S4U2Proxy", service, target);
+    println!("{} can now impersonate users on {} via S4U2Proxy", service, target);
     Ok(())
 }

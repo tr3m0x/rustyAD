@@ -1,5 +1,5 @@
 use clap::Subcommand;
-use tracing::info;
+
 
 use crate::connection::ConnectionHandler;
 
@@ -43,6 +43,6 @@ async fn move_object(
     ldap.modify_replace(&target_dn, "distinguishedName", vec![&new_dn])
         .await?;
 
-    info!("{} moved to {}", target, new_parent);
+    println!("{} moved to {}", target, new_parent);
     Ok(())
 }
