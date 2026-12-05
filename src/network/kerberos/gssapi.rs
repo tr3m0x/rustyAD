@@ -48,24 +48,25 @@ impl GssapiSession {
     // ── AES GSS_Wrap (RFC 4121 §4.2.6.2) ───────────────────────────
 
     fn aes_wrap(&mut self, data: &[u8]) -> Vec<u8> {
-        let blocksize = 16;
-        let pad = (blocksize - (data.len() % blocksize)) & 15;
-        let mut padded = data.to_vec();
-        padded.resize(padded.len() + pad, 0xFF);
+        // Microsoft's AES CFX implementation uses EC=0 (no filler) and relies
+        // on AES-CTS handling arbitrary plaintext lengths; it rotates by RRC
+        // only. Padding to blocksize + rotating by RRC+EC (as kerbad does) is
+        // never exercised against AD and the DC cannot un-rotate it.
+        let ec = 0usize;
 
         // Build wrap token header (16 bytes)
         let mut header = [0u8; 16];
         header[0] = 0x05; // TOK_ID
         header[1] = 0x04;
-        header[2] = 0x06; // Flags: Sealed | AcceptorSubkey (matches kerbad)
+        header[2] = 0x02; // Flags: Sealed (no AcceptorSubkey; AD asserts none)
         header[3] = 0xFF; // Filler
-        header[4..6].copy_from_slice(&(pad as u16).to_be_bytes()); // EC
-        header[6..8].copy_from_slice(&0u16.to_be_bytes()); // RRC (set to 0 before encryption)
+        header[4..6].copy_from_slice(&(ec as u16).to_be_bytes()); // EC = 0
+        header[6..8].copy_from_slice(&0u16.to_be_bytes()); // RRC (0 before encryption)
         header[8..16].copy_from_slice(&self.send_seq.to_be_bytes()); // SND_SEQ
 
-        // Encrypt: plaintext = data + padding + header
-        // Using the simplified profile encrypt (adds confounder + HMAC)
-        let mut to_encrypt = padded.clone();
+        // Encrypt: plaintext = data + header (no filler). Simplified profile
+        // adds the 16-byte confounder and 12-byte HMAC.
+        let mut to_encrypt = data.to_vec();
         to_encrypt.extend_from_slice(&header);
 
         let cipher_text = crypto::krb_encrypt(
@@ -74,10 +75,10 @@ impl GssapiSession {
             &to_encrypt,
         );
 
-        // RRC = 28 per RFC 4121 §4.2.5
-        // 28 = 16 (confounder) + 12 (HMAC)
+        // RRC = 28 per RFC 4121 §4.2.5 (16 confounder + 12 HMAC). With EC=0,
+        // rotate right by RRC.
         let rrc = 28usize;
-        let rotated = rotate(&cipher_text, rrc + pad);
+        let rotated = rotate(&cipher_text, rrc + ec);
 
         // Final token: header (with RRC) + rotated ciphertext
         let mut final_header = header;

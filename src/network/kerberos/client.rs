@@ -659,10 +659,12 @@ pub async fn get_service_ticket(
         padata_data: ExplicitContextTag2::from(OctetStringAsn1(ap_der)),
     };
 
-    // Request an RC4 session key first: Microsoft AD's LDAP SASL GSSAPI sealing
-    // uses RC4-HMAC (RFC 4757) regardless of ticket enctype, so we need the
-    // service-ticket session key to be etype 23. AES is kept as a fallback.
-    let etype_list = [crypto::ETYPE_RC4_HMAC, crypto::ETYPE_AES256_CTS, crypto::ETYPE_AES128_CTS];
+    // Prefer AES for the service-ticket session key, falling back to RC4.
+    // The GSSAPI layer seals per-message tokens with whichever the KDC returns:
+    // AES uses RFC 4121 CFX wrapping (EC=0, rotate by RRC), RC4 uses the
+    // RFC 1964/4757 token. This works on hardened DCs (RC4 disabled → AES) and
+    // on legacy ones (AES disabled → RC4).
+    let etype_list = [crypto::ETYPE_AES256_CTS, crypto::ETYPE_AES128_CTS, crypto::ETYPE_RC4_HMAC];
     let etype_asn1: Vec<IntegerAsn1> = etype_list.iter().map(|&e| IntegerAsn1(vec![e as u8])).collect();
 
     let body = KdcReqBody {
