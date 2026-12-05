@@ -122,7 +122,7 @@ async fn set_owner(
     Ok(())
 }
 
-fn encode_password(pass: &str) -> Vec<u8> {
+pub fn encode_password(pass: &str) -> Vec<u8> {
     let quoted = format!("\"{}\"", pass);
     quoted.encode_utf16().flat_map(|c| c.to_le_bytes()).collect()
 }

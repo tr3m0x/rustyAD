@@ -376,6 +376,23 @@ impl AdLdapClient {
             .map_err(|e| RustyAdError::Generic(e))
     }
 
+    /// Add an object whose attribute values may contain binary data (e.g. the
+    /// UTF-16LE `unicodePwd` set when creating a computer or user account).
+    pub async fn add_entry_bin(
+        &mut self,
+        dn: &str,
+        attrs: Vec<(&str, Vec<Vec<u8>>)>,
+    ) -> Result<()> {
+        let bin_attrs: Vec<(&str, Vec<&[u8]>)> = attrs
+            .iter()
+            .map(|(k, vs)| (*k, vs.iter().map(|v| v.as_slice()).collect()))
+            .collect();
+        self.raw
+            .add(dn, &bin_attrs, None)
+            .await
+            .map_err(|e| RustyAdError::Generic(e))
+    }
+
     pub async fn delete_entry(&mut self, dn: &str) -> Result<()> {
         self.raw
             .delete(dn, None)

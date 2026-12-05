@@ -138,7 +138,7 @@ async fn add_computer(
     let dn = format!("CN={},{}", hostname, container);
     let sam = format!("{}$", hostname);
     let dns_name = format!("{}.{}", hostname, ldap.domain_name);
-    let encoded_pass = format!("\"{}\"", newpass);
+    let encoded_pass = crate::commands::set::encode_password(newpass);
     let spns = vec![
         format!("HOST/{}", hostname),
         format!("HOST/{}", dns_name),
@@ -146,17 +146,19 @@ async fn add_computer(
         format!("RestrictedKrbHost/{}", dns_name),
     ];
 
-    let spn_refs: Vec<&str> = spns.iter().map(|s| s.as_str()).collect();
-
-    ldap.add_entry(
+    let b = |s: &str| s.as_bytes().to_vec();
+    ldap.add_entry_bin(
         &dn,
         vec![
-            ("objectClass", vec!["top", "person", "organizationalPerson", "user", "computer"]),
-            ("dnsHostName", vec![&dns_name]),
-            ("userAccountControl", vec!["4096"]),
-            ("servicePrincipalName", spn_refs),
-            ("sAMAccountName", vec![&sam]),
-            ("unicodePwd", vec![&encoded_pass]),
+            (
+                "objectClass",
+                vec![b("top"), b("person"), b("organizationalPerson"), b("user"), b("computer")],
+            ),
+            ("dnsHostName", vec![b(&dns_name)]),
+            ("userAccountControl", vec![b("4096")]),
+            ("servicePrincipalName", spns.iter().map(|s| b(s)).collect()),
+            ("sAMAccountName", vec![b(&sam)]),
+            ("unicodePwd", vec![encoded_pass]),
         ],
     )
     .await?;
@@ -180,16 +182,20 @@ async fn add_user(
     };
 
     let dn = format!("CN={},{}", sam, container);
-    let encoded_pass = format!("\"{}\"", newpass);
+    let encoded_pass = crate::commands::set::encode_password(newpass);
 
-    ldap.add_entry(
+    let b = |s: &str| s.as_bytes().to_vec();
+    ldap.add_entry_bin(
         &dn,
         vec![
-            ("objectClass", vec!["top", "person", "organizationalPerson", "user"]),
-            ("distinguishedName", vec![&dn]),
-            ("sAMAccountName", vec![sam]),
-            ("userAccountControl", vec!["544"]),
-            ("unicodePwd", vec![&encoded_pass]),
+            (
+                "objectClass",
+                vec![b("top"), b("person"), b("organizationalPerson"), b("user")],
+            ),
+            ("distinguishedName", vec![b(&dn)]),
+            ("sAMAccountName", vec![b(sam)]),
+            ("userAccountControl", vec![b("544")]),
+            ("unicodePwd", vec![encoded_pass]),
         ],
     )
     .await?;
