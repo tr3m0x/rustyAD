@@ -23,8 +23,8 @@ pub struct Cli {
     #[arg(short, long)]
     pub password: Option<String>,
 
-    /// Enable Kerberos authentication (optional args: kdc=IP, ccache=/path)
-    #[arg(short, long, num_args = 0..)]
+    /// Enable Kerberos authentication (optional value: -k=ccache=/path)
+    #[arg(short, long, num_args = 0..=1, require_equals = true)]
     pub kerberos: Option<Vec<String>>,
 
     /// Format for --password or -k keyfile

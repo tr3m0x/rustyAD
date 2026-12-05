@@ -48,7 +48,11 @@ fn rotate_right(data: &[u8], nbits: usize) -> Vec<u8> {
     for i in 0..data.len() {
         let src = (i + data.len() - byte_shift) % data.len();
         let prev = (src + data.len() - 1) % data.len();
-        result[i] = (data[src] >> bit_shift) | (data[prev] << (8 - bit_shift));
+        if bit_shift == 0 {
+            result[i] = data[src];
+        } else {
+            result[i] = (data[src] >> bit_shift) | (data[prev] << (8 - bit_shift));
+        }
     }
     result
 }
@@ -56,17 +60,11 @@ fn rotate_right(data: &[u8], nbits: usize) -> Vec<u8> {
 fn add_ones_complement(a: &[u8], b: &[u8]) -> Vec<u8> {
     let n = a.len();
     let mut v: Vec<u16> = a.iter().zip(b.iter()).map(|(&x, &y)| x as u16 + y as u16).collect();
-    loop {
-        let mut carry = false;
+    while v.iter().any(|&x| x & !0xff != 0) {
+        let old = v.clone();
         for i in 0..n {
-            let prev = (i + n - 1) % n;
-            v[i] = (v[i] & 0xff) + (v[prev] >> 8);
-            if v[i] > 0xff {
-                carry = true;
-            }
-        }
-        if !carry {
-            break;
+            let next = (i + 1) % n;
+            v[i] = (old[next] >> 8) + (old[i] & 0xff);
         }
     }
     v.iter().map(|&x| x as u8).collect()
@@ -453,5 +451,122 @@ pub fn etype_from_key_len(key_len: usize) -> i32 {
         16 => ETYPE_RC4_HMAC,
         32 => ETYPE_AES256_CTS,
         _ => ETYPE_AES256_CTS,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_nfold_known() {
+        let usage = vec![0u8, 0, 0, 1, 0x55];
+        let folded = nfold(&usage, 32);
+        assert_eq!(
+            hex::encode(&folded),
+            "50b9d483351ff8055403ff014fc07ea074a9076a40f00aa807fe029f80fd40e9"
+        );
+    }
+
+    #[test]
+    fn test_aes256_key_derivation() {
+        let key = Key::new(
+            ETYPE_AES256_CTS,
+            hex::decode("b83f2a815e7770a277f2b56b7e6ac128ccf8430ce2104841db66ed3b0320be56").unwrap(),
+        );
+        let ki = derive_key(&key, &usage_bytes(1, 0x55));
+        let ke = derive_key(&key, &usage_bytes(1, 0xAA));
+        assert_eq!(
+            hex::encode(&ki.contents),
+            "1b1058d40aa873eb03e8b285132d660dbc34b924b6fd2804da39e47069af1acd"
+        );
+        assert_eq!(
+            hex::encode(&ke.contents),
+            "578ca8eebbd3b13bd578f740604c3d9029a48b898e6e89c6bbb9cb9d10becd1f"
+        );
+    }
+
+    #[test]
+    fn test_aes256_encrypt_decrypt_roundtrip() {
+        let key = Key::new(
+            ETYPE_AES256_CTS,
+            hex::decode("b83f2a815e7770a277f2b56b7e6ac128ccf8430ce2104841db66ed3b0320be56").unwrap(),
+        );
+        let plaintext = b"Hello World 1234";
+        let ciphertext = encrypt(&key, 1, plaintext);
+        let decrypted = decrypt(&key, 1, &ciphertext).unwrap();
+        assert_eq!(decrypted, plaintext);
+    }
+
+    #[test]
+    fn test_aes256_encrypt_known_vector() {
+        // Compare with Python kerbad output: confounder=0x01*16, plaintext="Hello World 1234"
+        // Python output: 6fb95b0c4268e9ce0bd63bbe74cab13ee99438892020725f7e744975ba95238467b735a839dab405a505dd82
+        let key = Key::new(
+            ETYPE_AES256_CTS,
+            hex::decode("b83f2a815e7770a277f2b56b7e6ac128ccf8430ce2104841db66ed3b0320be56").unwrap(),
+        );
+        let ke = derive_key(&key, &usage_bytes(1, 0xAA));
+        let ki = derive_key(&key, &usage_bytes(1, 0x55));
+
+        let confounder = [0x01u8; 16];
+        let plaintext = b"Hello World 1234";
+        let mut basic_plaintext = Vec::new();
+        basic_plaintext.extend_from_slice(&confounder);
+        basic_plaintext.extend_from_slice(plaintext);
+
+        let ctext = aes_cts_encrypt(&ke.contents, &basic_plaintext);
+        let mut mac = hmac_sha1(&ki.contents);
+        mac.update(&basic_plaintext);
+        let hmac_result = mac.finalize().into_bytes();
+
+        let mut result = ctext;
+        result.extend_from_slice(&hmac_result[..12]);
+        assert_eq!(
+            hex::encode(&result),
+            "6fb95b0c4268e9ce0bd63bbe74cab13ee99438892020725f7e744975ba95238467b735a839dab405a505dd82"
+        );
+    }
+
+    #[test]
+    fn test_aes256_encrypt_gssapi_vector() {
+        // Compare with kerbad GSS_Wrap encrypt: key_usage=24, confounder=0x01*16
+        // plaintext = "Hello World 1234" + 16-byte GSSAPI header (05 04 06 ff 00*12)
+        // kerbad output: 310475b86b006815fea419f78a343f8085622f05d392d67e9051940b8ce84e29b003fccfccfa3f3126dde569e46577d3790108d169491576d13c9871
+        let key = Key::new(
+            ETYPE_AES256_CTS,
+            hex::decode("b83f2a815e7770a277f2b56b7e6ac128ccf8430ce2104841db66ed3b0320be56").unwrap(),
+        );
+        let ke = derive_key(&key, &usage_bytes(24, 0xAA));
+        let ki = derive_key(&key, &usage_bytes(24, 0x55));
+
+        let confounder = [0x01u8; 16];
+        let mut plaintext = b"Hello World 1234".to_vec();
+        plaintext.extend_from_slice(&[0x05, 0x04, 0x06, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+
+        let mut basic_plaintext = Vec::new();
+        basic_plaintext.extend_from_slice(&confounder);
+        basic_plaintext.extend_from_slice(&plaintext);
+
+        let ctext = aes_cts_encrypt(&ke.contents, &basic_plaintext);
+        let mut mac = hmac_sha1(&ki.contents);
+        mac.update(&basic_plaintext);
+        let hmac_result = mac.finalize().into_bytes();
+
+        let mut result = ctext;
+        result.extend_from_slice(&hmac_result[..12]);
+        assert_eq!(
+            hex::encode(&result),
+            "310475b86b006815fea419f78a343f8085622f05d392d67e9051940b8ce84e29b003fccfccfa3f3126dde569e46577d3790108d169491576d13c9871"
+        );
+    }
+
+    #[test]
+    fn test_string_to_key() {
+        let key = string_to_key(ETYPE_AES256_CTS, "!Gemma4James!", "CITY.LOCALemma.hayes");
+        assert_eq!(
+            hex::encode(&key.contents),
+            "b83f2a815e7770a277f2b56b7e6ac128ccf8430ce2104841db66ed3b0320be56"
+        );
     }
 }

@@ -6,7 +6,7 @@ use picky_asn1::date::Date;
 use picky_asn1::restricted_string::Ia5String;
 use picky_asn1::wrapper::{
     Asn1SequenceOf, BitStringAsn1, ExplicitContextTag0, ExplicitContextTag1, ExplicitContextTag2,
-    ExplicitContextTag3, ExplicitContextTag4, ExplicitContextTag5, ExplicitContextTag6,
+    ExplicitContextTag3, ExplicitContextTag4, ExplicitContextTag5,
     ExplicitContextTag7, ExplicitContextTag8, GeneralStringAsn1, IntegerAsn1, OctetStringAsn1,
     Optional,
 };
@@ -17,7 +17,7 @@ use picky_krb::constants::types::{
     AP_REQ_MSG_TYPE, AS_REQ_MSG_TYPE, NT_PRINCIPAL, NT_SRV_INST, TGS_REQ_MSG_TYPE,
 };
 use picky_krb::data_types::{
-    Authenticator, AuthenticatorInner, Checksum, EncryptedData, EncryptionKey, KerberosTime,
+    Authenticator, AuthenticatorInner, Checksum, EncryptedData, KerberosTime,
     PaData, PrincipalName, Ticket,
 };
 use picky_krb::messages::{
@@ -227,8 +227,10 @@ pub async fn get_tgt_password(
     } else {
         crypto::string_to_key(server_etype, password, &server_salt)
     };
+    debug!("Derived key: {}", hex::encode(&key.contents));
 
     let timestamp = build_pa_enc_timestamp(&key)?;
+    debug!("PA-ENC-TIMESTAMP ({} bytes): {}", timestamp.len(), hex::encode(&timestamp));
     let etype_asn1: Vec<IntegerAsn1> = etypes.iter().map(|&e| IntegerAsn1(vec![e as u8])).collect();
     let body = build_kdc_req_body(&cname, &sname, &realm, &etype_asn1)?;
 
@@ -657,7 +659,10 @@ pub async fn get_service_ticket(
         padata_data: ExplicitContextTag2::from(OctetStringAsn1(ap_der)),
     };
 
-    let etype_list = [crypto::ETYPE_AES256_CTS, crypto::ETYPE_AES128_CTS, crypto::ETYPE_RC4_HMAC];
+    // Request an RC4 session key first: Microsoft AD's LDAP SASL GSSAPI sealing
+    // uses RC4-HMAC (RFC 4757) regardless of ticket enctype, so we need the
+    // service-ticket session key to be etype 23. AES is kept as a fallback.
+    let etype_list = [crypto::ETYPE_RC4_HMAC, crypto::ETYPE_AES256_CTS, crypto::ETYPE_AES128_CTS];
     let etype_asn1: Vec<IntegerAsn1> = etype_list.iter().map(|&e| IntegerAsn1(vec![e as u8])).collect();
 
     let body = KdcReqBody {
@@ -727,23 +732,16 @@ pub fn build_ap_req_for_ldap(st: &ServiceTicket, seq_number: u32) -> Result<(Vec
         crypto::ETYPE_AES128_CTS => 16,
         _ => 16,
     };
-    let mut subkey_bytes = vec![0u8; subkey_len];
-    getrandom::fill(&mut subkey_bytes).expect("getrandom");
-
-    let subkey_etype = if subkey_len == 32 {
-        crypto::ETYPE_AES256_CTS
-    } else {
-        crypto::ETYPE_AES128_CTS
-    };
 
     // GSS checksum (RFC 4121 §4.1.1)
+    // Flags: GSS_C_CONF_FLAG | GSS_C_INTEG_FLAG | GSS_C_REPLAY_FLAG | GSS_C_SEQUENCE_FLAG
+    let flags: u32 = 0x10 | 0x20 | 0x04 | 0x08;
     let mut gss_cksum = Vec::new();
     gss_cksum.extend_from_slice(&16u32.to_le_bytes()); // channel binding length
     gss_cksum.extend_from_slice(&[0u8; 16]); // channel binding (empty)
-    // Flags: GSS_C_CONF_FLAG | GSS_C_INTEG_FLAG | GSS_C_REPLAY_FLAG | GSS_C_SEQUENCE_FLAG
-    let flags: u32 = 0x10 | 0x20 | 0x04 | 0x08;
     gss_cksum.extend_from_slice(&flags.to_le_bytes());
 
+    // No subkey in authenticator — GSSAPI session uses the TGS session key
     let authenticator = Authenticator::from(AuthenticatorInner {
         authenticator_vno: ExplicitContextTag0::from(IntegerAsn1(vec![5])),
         crealm: ExplicitContextTag1::from(krb_string(&st.crealm)?),
@@ -754,10 +752,7 @@ pub fn build_ap_req_for_ldap(st: &ServiceTicket, seq_number: u32) -> Result<(Vec
         }))),
         cusec: ExplicitContextTag4::from(IntegerAsn1(vec![0])),
         ctime: ExplicitContextTag5::from(now_kerberos_time()),
-        subkey: Optional::from(Some(ExplicitContextTag6::from(EncryptionKey {
-            key_type: ExplicitContextTag0::from(IntegerAsn1(vec![subkey_etype as u8])),
-            key_value: ExplicitContextTag1::from(OctetStringAsn1(subkey_bytes.clone())),
-        }))),
+        subkey: Optional::from(None),
         seq_number: Optional::from(Some(ExplicitContextTag7::from(IntegerAsn1(
             seq_number.to_be_bytes().to_vec(),
         )))),
@@ -766,13 +761,14 @@ pub fn build_ap_req_for_ldap(st: &ServiceTicket, seq_number: u32) -> Result<(Vec
 
     let auth_der =
         picky_asn1_der::to_vec(&authenticator).map_err(|e| format!("authenticator: {}", e))?;
-    let enc_auth = crypto::krb_encrypt(&st.session_key, 11, &auth_der); // key usage 11 = AP-REQ authenticator (subkey)
+    let enc_auth = crypto::krb_encrypt(&st.session_key, 11, &auth_der);
 
+    // No mutual-required: AP-REQ options = 0 (empty)
     let ap_req = ApReq::from(ApReqInner {
         pvno: ExplicitContextTag0::from(IntegerAsn1(vec![5])),
         msg_type: ExplicitContextTag1::from(IntegerAsn1(vec![AP_REQ_MSG_TYPE])),
         ap_options: ExplicitContextTag2::from(BitStringAsn1::from(BitString::with_bytes(vec![
-            0x20, 0x00, 0x00, 0x00, // mutual-required
+            0x00, 0x00, 0x00, 0x00,
         ]))),
         ticket: ExplicitContextTag3::from(st.ticket.clone()),
         authenticator: ExplicitContextTag4::from(encrypted_data(st.session_key.enctype, enc_auth)),
@@ -781,8 +777,9 @@ pub fn build_ap_req_for_ldap(st: &ServiceTicket, seq_number: u32) -> Result<(Vec
     let ap_der = picky_asn1_der::to_vec(&ap_req).map_err(|e| format!("AP-REQ: {}", e))?;
     let gss_token = spnego_krb5_wrap(&ap_der);
 
-    let subkey = Key::new(subkey_etype, subkey_bytes);
-    Ok((gss_token, subkey))
+    // Return the TGS session key — this is what the GSSAPI session will use
+    let session_key = Key::new(st.session_key.enctype, st.session_key.contents.clone());
+    Ok((gss_token, session_key))
 }
 
 // ── SPNEGO/GSS wrapping for AP-REQ ──────────────────────────────────
@@ -811,6 +808,153 @@ fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&der_len(content.len()));
     out.extend_from_slice(content);
     out
+}
+
+/// Parse SPNEGO negTokenResp to extract AP-REP, decrypt EncAPRepPart,
+/// and return the server's subkey (acceptor subkey) if present.
+/// `session_key` is the service ticket session key (used to encrypt the AP-REP enc-part).
+/// `our_subkey` is the subkey we sent in the authenticator.
+pub fn extract_ap_rep_subkey(
+    spnego_resp: &[u8],
+    session_key: &Key,
+    our_subkey: &Key,
+) -> Result<Option<Key>, String> {
+    // SPNEGO negTokenResp: [1] SEQUENCE { [0] negResult, [1] mechOID, [2] responseToken }
+    let (_, inner) = decode_context_tag(spnego_resp, 0xa1)?;
+    let (_, seq) = decode_tlv_simple(&inner)?;
+
+    // Find [2] responseToken
+    let mut pos = 0;
+    let mut response_token = None;
+    while pos < seq.len() {
+        let (tag, val, next) = decode_tlv_at(&seq, pos)?;
+        if tag == 0xa2 {
+            // OCTET STRING inside context [2]
+            let (_, octets) = decode_tlv_simple(val)?;
+            response_token = Some(octets.to_vec());
+        }
+        pos = next;
+    }
+    let response_token = response_token.ok_or("No responseToken in SPNEGO")?;
+
+    // responseToken = GSS-Kerberos APPLICATION[0] { OID, TOK_ID(0x0200), AP-REP }
+    let (_, app0_inner) = decode_tlv_simple(&response_token)?;
+    // Skip KRB5 OID (06 09 ...)
+    let (_, _, after_oid) = decode_tlv_at(app0_inner, 0)?;
+    // Skip 2-byte TOK_ID (0x02 0x00 for AP-REP)
+    if after_oid + 2 > app0_inner.len() || app0_inner[after_oid] != 0x02 || app0_inner[after_oid + 1] != 0x00 {
+        return Err("Expected AP-REP TOK_ID 0x0200".into());
+    }
+    let ap_rep_der = &app0_inner[after_oid + 2..];
+
+    // Parse AP-REP: APPLICATION[15] SEQUENCE { pvno[0], msg-type[1], enc-part[2] }
+    let ap_rep: picky_krb::messages::ApRep =
+        picky_asn1_der::from_bytes(ap_rep_der).map_err(|e| format!("parse AP-REP: {}", e))?;
+
+    let enc_data = &ap_rep.0.enc_part.0;
+    let etype = parse_int_from_asn1_bytes(&enc_data.etype.0 .0);
+    let cipher = &enc_data.cipher.0 .0;
+
+    // Decrypt EncAPRepPart: key usage 12 (AP_REP_ENCPART)
+    // Per RFC 4120, AP-REP enc-part is encrypted with the session key from the ticket.
+    // If the authenticator included a subkey, some implementations use that instead.
+    let plain = crypto::krb_decrypt(session_key, 12, cipher)
+        .or_else(|_| crypto::krb_decrypt(our_subkey, 12, cipher))
+        .map_err(|e| format!("AP-REP decrypt: {}", e))?;
+
+    // EncAPRepPart: APPLICATION[27] SEQUENCE { ctime[0], cusec[1], subkey[2]?, seq-number[3]? }
+    // We need to extract the subkey from [2]
+    let (_, enc_rep_seq) = decode_tlv_simple(&plain)?; // APPLICATION[27]
+    let (_, seq_inner) = decode_tlv_simple(enc_rep_seq)?; // SEQUENCE
+
+    let mut spos = 0;
+    while spos < seq_inner.len() {
+        let (tag, val, next) = decode_tlv_at(seq_inner, spos)?;
+        if tag == 0xa2 {
+            // subkey: EncryptionKey SEQUENCE { [0] keytype INTEGER, [1] keyvalue OCTET STRING }
+            let (_, key_seq) = decode_tlv_simple(val)?;
+            let mut kpos = 0;
+            let mut key_etype = 0i32;
+            let mut key_bytes = Vec::new();
+            while kpos < key_seq.len() {
+                let (ktag, kval, knext) = decode_tlv_at(key_seq, kpos)?;
+                if ktag == 0xa0 {
+                    let (_, int_bytes) = decode_tlv_simple(kval)?;
+                    key_etype = parse_int_from_asn1_bytes(int_bytes);
+                } else if ktag == 0xa1 {
+                    let (_, octets) = decode_tlv_simple(kval)?;
+                    key_bytes = octets.to_vec();
+                }
+                kpos = knext;
+            }
+            if !key_bytes.is_empty() {
+                tracing::debug!("AP-REP subkey: etype={}, {} bytes", key_etype, key_bytes.len());
+                return Ok(Some(Key::new(key_etype, key_bytes)));
+            }
+        }
+        spos = next;
+    }
+
+    Ok(None) // No subkey in AP-REP (use initiator's subkey)
+}
+
+fn decode_context_tag(data: &[u8], expected_tag: u8) -> Result<(u8, Vec<u8>), String> {
+    if data.is_empty() || data[0] != expected_tag {
+        return Err(format!("expected tag 0x{:02x}, got 0x{:02x}", expected_tag, data.get(0).copied().unwrap_or(0)));
+    }
+    let (_, val) = decode_tlv_simple(data)?;
+    Ok((expected_tag, val.to_vec()))
+}
+
+fn decode_tlv_simple(data: &[u8]) -> Result<(u8, &[u8]), String> {
+    if data.len() < 2 {
+        return Err("TLV too short".into());
+    }
+    let tag = data[0];
+    let (len, hdr_len) = if data[1] & 0x80 == 0 {
+        (data[1] as usize, 2)
+    } else {
+        let num = (data[1] & 0x7f) as usize;
+        if data.len() < 2 + num {
+            return Err("TLV length bytes truncated".into());
+        }
+        let mut len = 0usize;
+        for i in 0..num {
+            len = (len << 8) | data[2 + i] as usize;
+        }
+        (len, 2 + num)
+    };
+    if data.len() < hdr_len + len {
+        return Err(format!("TLV truncated: need {} have {}", hdr_len + len, data.len()));
+    }
+    Ok((tag, &data[hdr_len..hdr_len + len]))
+}
+
+fn decode_tlv_at(data: &[u8], pos: usize) -> Result<(u8, &[u8], usize), String> {
+    if pos >= data.len() {
+        return Err("past end".into());
+    }
+    let tag = data[pos];
+    let (len, hdr_len) = if data[pos + 1] & 0x80 == 0 {
+        (data[pos + 1] as usize, 2)
+    } else {
+        let num = (data[pos + 1] & 0x7f) as usize;
+        let mut len = 0usize;
+        for i in 0..num {
+            len = (len << 8) | data[pos + 2 + i] as usize;
+        }
+        (len, 2 + num)
+    };
+    let start = pos + hdr_len;
+    Ok((tag, &data[start..start + len], start + len))
+}
+
+fn parse_int_from_asn1_bytes(data: &[u8]) -> i32 {
+    let mut val = 0i32;
+    for &b in data {
+        val = (val << 8) | b as i32;
+    }
+    val
 }
 
 fn spnego_krb5_wrap(ap_req_der: &[u8]) -> Vec<u8> {

@@ -220,6 +220,8 @@ impl RawLdapClient {
             }
             Some(SessionSecurity::Gssapi(sec)) => {
                 let wrapped = sec.wrap(data);
+                debug!("GSSAPI send: plaintext={} bytes, wrapped={} bytes, first 32: {}",
+                       data.len(), wrapped.len(), hex::encode(&wrapped[..std::cmp::min(32, wrapped.len())]));
                 self.stream.write_all(&wrapped).await.map_err(|e| format!("Write GSSAPI: {}", e))?;
             }
             None => {
@@ -236,11 +238,14 @@ impl RawLdapClient {
             let mut len_buf = [0u8; 4];
             self.read_exact(&mut len_buf).await?;
             let len = u32::from_be_bytes(len_buf) as usize;
+            debug!("SASL recv: len_bytes={:02x}{:02x}{:02x}{:02x} len={}",
+                   len_buf[0], len_buf[1], len_buf[2], len_buf[3], len);
             if len > 1_000_000 {
                 return Err(format!("SASL length too large: {} — likely framing error", len));
             }
             let mut data = vec![0u8; len];
             self.read_exact(&mut data).await?;
+            debug!("SASL recv: data first 32 bytes: {}", hex::encode(&data[..std::cmp::min(32, data.len())]));
             match &mut self.session_security {
                 Some(SessionSecurity::Ntlm(sec)) => sec.unseal(&data),
                 Some(SessionSecurity::Gssapi(sec)) => sec.unwrap(&data),
@@ -535,6 +540,11 @@ impl RawLdapClient {
 
         let seq_number = 0u32;
         let (gss_token, subkey) = build_ap_req_for_ldap(service_ticket, seq_number)?;
+        debug!("Our AP-REQ subkey (etype={}, {} bytes): {}",
+               subkey.enctype, subkey.contents.len(), hex::encode(&subkey.contents));
+        debug!("Service ticket session key (etype={}, {} bytes): {}",
+               service_ticket.session_key.enctype, service_ticket.session_key.contents.len(),
+               hex::encode(&service_ticket.session_key.contents));
 
         // Step 1: Send AP-REQ in SASL GSSAPI bind
         let bind_req = encode_tlv(
@@ -545,7 +555,7 @@ impl RawLdapClient {
                 encode_tlv(
                     0xa3,
                     &[
-                        encode_octet_string(b"GSSAPI"),
+                        encode_octet_string(b"GSS-SPNEGO"),
                         encode_octet_string(&gss_token),
                     ]
                     .concat(),
@@ -558,53 +568,60 @@ impl RawLdapClient {
         let (_, resp) = self.recv_ldap().await?;
         let (rc, _, diag, sasl_creds) = Self::parse_ldap_result(&resp)?;
 
-        if rc != LDAP_RESULT_SASL_BIND_IN_PROGRESS {
+        if rc == LDAP_RESULT_SASL_BIND_IN_PROGRESS {
+            debug!("Got Kerberos AP-REP (rc=14), sending security layer negotiation");
+
+            // Step 2: Process AP-REP — the server's security layer token is in sasl_creds.
+            // We need to unwrap it to get the server's supported security layers,
+            // then send back our choice.
+            // For now, we wrap our security layer choice with GSSAPI.
+            let sec_layer_data: [u8; 4] = [0x04, 0x00, 0xFF, 0xFF];
+
+            // Wrap the security layer bytes with GSSAPI
+            let mut session = super::kerberos::gssapi::GssapiSession::new(
+                subkey.clone(),
+                seq_number,
+            );
+            let wrapped = session.wrap(&sec_layer_data);
+
+            let bind_req2 = encode_tlv(
+                TAG_BIND_REQUEST,
+                &[
+                    encode_integer(3),
+                    encode_octet_string(b""),
+                    encode_tlv(
+                        0xa3,
+                        &[
+                            encode_octet_string(b"GSS-SPNEGO"),
+                            encode_octet_string(&wrapped),
+                        ]
+                        .concat(),
+                    ),
+                ]
+                .concat(),
+            );
+
+            let msg = Self::build_ldap_message_with_id(id + 1, bind_req2);
+            self.send_raw(&msg).await?;
+            let (_, resp2) = self.recv_ldap().await?;
+            let (rc2, _, diag2, _) = Self::parse_ldap_result(&resp2)?;
+
+            if rc2 != 0 {
+                return Err(format!("Kerberos GSSAPI bind failed: rc={} {}", rc2, diag2));
+            }
+        } else if rc == 0 {
+            let creds_len = sasl_creds.as_ref().map(|c| c.len()).unwrap_or(0);
+            debug!("Kerberos SPNEGO accepted (rc=0), sasl_creds={} bytes", creds_len);
+        } else {
             return Err(format!(
-                "Kerberos GSSAPI: expected SASL_BIND_IN_PROGRESS (14), got rc={} {}",
-                rc, diag
+                "Kerberos GSSAPI: unexpected rc={} {}", rc, diag
             ));
         }
-        debug!("Got Kerberos AP-REP (rc=14)");
 
-        // Step 2: Process AP-REP (we don't need to decrypt it for LDAP,
-        // just acknowledge the security layer negotiation)
-        // Send the final SASL response: 4 bytes of security layer + max buffer size
-        let mut sec_layer = Vec::new();
-        // Security layer: confidentiality (4) + integrity (2) + no-protection (1) = 7
-        // But we want confidentiality, so set bit 2 (0x04)
-        sec_layer.push(0x04); // confidentiality
-        // Max buffer size: 0x00FFFFFF (16MB) in 3 bytes big-endian
-        sec_layer.push(0x00);
-        sec_layer.push(0xFF);
-        sec_layer.push(0xFF);
-
-        let bind_req2 = encode_tlv(
-            TAG_BIND_REQUEST,
-            &[
-                encode_integer(3),
-                encode_octet_string(b""),
-                encode_tlv(
-                    0xa3,
-                    &[
-                        encode_octet_string(b"GSSAPI"),
-                        encode_octet_string(&sec_layer),
-                    ]
-                    .concat(),
-                ),
-            ]
-            .concat(),
-        );
-
-        let msg = Self::build_ldap_message_with_id(id, bind_req2);
-        self.send_raw(&msg).await?;
-        let (_, resp2) = self.recv_ldap().await?;
-        let (rc2, _, diag2, _) = Self::parse_ldap_result(&resp2)?;
-
-        if rc2 != 0 {
-            return Err(format!("Kerberos GSSAPI bind failed: rc={} {}", rc2, diag2));
-        }
-
-        // Set up GSSAPI session encryption
+        // Use the TGS session key for GSSAPI — subkey is the same as TGS session key
+        // (we don't generate a separate subkey in the authenticator)
+        debug!("GSSAPI session key (etype={}, {} bytes): {}",
+               subkey.enctype, subkey.contents.len(), hex::encode(&subkey.contents));
         debug!("Kerberos GSSAPI sealing enabled — all subsequent messages will be encrypted");
         self.session_security = Some(SessionSecurity::Gssapi(
             GssapiSession::new(subkey, seq_number),
