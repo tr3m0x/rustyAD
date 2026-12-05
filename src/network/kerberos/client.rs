@@ -108,6 +108,16 @@ fn encrypted_data(etype: i32, cipher: Vec<u8>) -> EncryptedData {
 
 // ── KDC network exchange (TCP/88) ───────────────────────────────────
 
+/// Public entry point for other modules (e.g. pkinit).
+pub async fn kdc_exchange_pub(kdc: &str, port: u16, request: &[u8]) -> Result<Vec<u8>, String> {
+    kdc_exchange(kdc, port, request).await
+}
+
+/// Public wrapper to build a PrincipalName from other modules.
+pub fn principal_name_pub(name_type: u8, parts: &[&str]) -> Result<PrincipalName, String> {
+    principal_name(name_type, parts)
+}
+
 async fn kdc_exchange(kdc: &str, port: u16, request: &[u8]) -> Result<Vec<u8>, String> {
     let addr = format!("{}:{}", kdc, port);
     trace!("KDC connect {}, sending {} bytes", addr, request.len());

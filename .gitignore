@@ -1,1 +1,5 @@
 /target
+*.pfx
+*_cert.pem
+*_priv.pem
+*.ccache

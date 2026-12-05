@@ -31,8 +31,8 @@ nom = "8"
 base64 = "0.22"
 md-5 = "0.10"
 md4 = "0.10"
-sha1 = "0.10"
-sha2 = "0.10"
+sha1 = { version = "0.10", features = ["oid"] }
+sha2 = { version = "0.10", features = ["oid"] }
 hmac = "0.12"
 aes = "0.8"
 cbc = "0.1"
@@ -57,6 +57,9 @@ getrandom = "0.3"
 bitflags = "2"
 hex = "0.4"
 chrono = { version = "0.4", features = ["serde"] }
+rsa = "0.9"
+picky-asn1-x509 = "0.15"
+num-bigint-dig = "0.8"
 
 [profile.release]
 lto = true

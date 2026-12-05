@@ -82,9 +82,8 @@ pub async fn run(cmd: &RemoveCommand, conn: &mut ConnectionHandler) -> anyhow::R
             remove_generic_all(conn, target, trustee).await
         }
         RemoveCommand::Rbcd { target, service } => remove_rbcd(conn, target, service).await,
-        RemoveCommand::ShadowCredentials { target, key: _ } => {
-            println!("remove shadowCredentials: {} (not yet fully implemented)", target);
-            anyhow::bail!("remove shadowCredentials — not yet implemented")
+        RemoveCommand::ShadowCredentials { target, key } => {
+            remove_shadow_credentials(conn, target, key.as_deref()).await
         }
         RemoveCommand::DnsRecord {
             name,
@@ -235,5 +234,69 @@ async fn remove_rbcd(
     ldap.modify_replace_bin(&dn, "msDS-AllowedToActOnBehalfOfOtherIdentity", vec![sd_bytes]).await?;
 
     println!("{} can no longer impersonate users on {} via S4U2Proxy", service, target);
+    Ok(())
+}
+
+async fn remove_shadow_credentials(
+    conn: &mut ConnectionHandler,
+    target: &str,
+    key_hash: Option<&str>,
+) -> anyhow::Result<()> {
+    let ldap = conn.ldap().await?;
+    let dn = ldap.dn_resolve(target).await?;
+
+    // Read current values
+    let entries = ldap
+        .search(
+            &dn,
+            "(objectClass=*)",
+            crate::network::LdapScope::Base,
+            vec!["msDS-KeyCredentialLink"],
+        )
+        .await?;
+    let current_keys: Vec<String> = entries
+        .first()
+        .and_then(|e| e.attrs.get("msDS-KeyCredentialLink"))
+        .cloned()
+        .unwrap_or_default();
+
+    if current_keys.is_empty() {
+        println!("No KeyCredentialLink entries on {}", target);
+        return Ok(());
+    }
+
+    if let Some(hash) = key_hash {
+        // Remove only the entry matching the given hash
+        // The hash is in the binary blob; we'd need to parse each entry
+        // For now, filter by checking if the hex blob contains the hash substring
+        let new_keys: Vec<&str> = current_keys
+            .iter()
+            .filter(|k| !k.to_lowercase().contains(&hash.to_lowercase()))
+            .map(|s| s.as_str())
+            .collect();
+
+        let removed = current_keys.len() - new_keys.len();
+        if removed == 0 {
+            println!("No KeyCredentialLink entry matching hash {} found", hash);
+            return Ok(());
+        }
+
+        ldap.modify_replace(&dn, "msDS-KeyCredentialLink", new_keys)
+            .await?;
+        println!(
+            "Removed {} KeyCredentialLink entry/entries matching {} from {}",
+            removed, hash, target
+        );
+    } else {
+        // Remove all
+        ldap.modify_replace(&dn, "msDS-KeyCredentialLink", vec![])
+            .await?;
+        println!(
+            "All {} KeyCredentialLink entries removed from {}",
+            current_keys.len(),
+            target
+        );
+    }
+
     Ok(())
 }
