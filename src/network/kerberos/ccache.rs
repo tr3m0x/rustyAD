@@ -83,8 +83,7 @@ pub fn parse_ccache(bytes: &[u8]) -> Result<Vec<CcacheCred>, String> {
         let client = r.principal()?;
         let server = r.principal()?;
         let key_type = r.u16()?;
-        let _etype = r.u16()?;
-        let klen = r.u16()? as usize;
+        let klen = r.u32()? as usize;
         let key = r.take(klen)?.to_vec();
         // times: authtime, starttime, endtime, renew_till
         let _ = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);

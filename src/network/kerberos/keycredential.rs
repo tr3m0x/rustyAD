@@ -29,7 +29,7 @@ pub struct KeyCredential {
 
 impl KeyCredential {
     /// Generate a new self-signed certificate + KeyCredential for the given subject.
-    pub fn generate(subject: &str) -> Result<Self, String> {
+    pub fn generate(subject: &str, domain: &str) -> Result<Self, String> {
         use rsa::pkcs8::EncodePrivateKey;
 
         // Generate 2048-bit RSA key
@@ -69,8 +69,7 @@ impl KeyCredential {
         // Creation time in .NET ticks (100-ns intervals since 0001-01-01)
         let creation_time = get_dotnet_ticks();
 
-        // Generate self-signed X.509 certificate using rcgen
-        let cert_der = build_self_signed_cert(&privkey, subject)
+        let cert_der = build_self_signed_cert(&privkey, subject, domain)
             .map_err(|e| format!("cert gen: {}", e))?;
 
         // Export private key as PKCS#8 DER
@@ -210,7 +209,7 @@ fn get_dotnet_ticks() -> u64 {
 
 /// Build a self-signed X.509 certificate (DER) using manual ASN.1 construction.
 /// This avoids pulling in rcgen and its dependency tree.
-fn build_self_signed_cert(privkey: &RsaPrivateKey, subject: &str) -> Result<Vec<u8>, String> {
+fn build_self_signed_cert(privkey: &RsaPrivateKey, subject: &str, domain: &str) -> Result<Vec<u8>, String> {
     use rsa::pkcs1v15::SigningKey;
     use rsa::pkcs8::EncodePublicKey;
     use sha2::Sha256 as Sha256Hash;
@@ -244,13 +243,13 @@ fn build_self_signed_cert(privkey: &RsaPrivateKey, subject: &str) -> Result<Vec<
     let name = der_sequence(&[rdn]);
     tbs.extend_from_slice(&name); // issuer = subject (self-signed)
 
-    // validity (40 years before/after, like bloodyAD)
+    // validity (40 years before/after, like bloodyAD/certipy)
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let not_before = now_secs - (40 * 365 * 86400); // ~40 years ago
-    let not_after = now_secs + (40 * 365 * 86400); // ~40 years from now
+    let not_before = now_secs - (40 * 365 * 86400);
+    let not_after = now_secs + (40 * 365 * 86400);
     let validity = der_sequence(&[
         generalized_time_from_epoch(not_before),
         generalized_time_from_epoch(not_after),
@@ -260,18 +259,22 @@ fn build_self_signed_cert(privkey: &RsaPrivateKey, subject: &str) -> Result<Vec<
     // subject Name (same as issuer)
     tbs.extend_from_slice(&name);
 
-    // subjectPublicKeyInfo
-    let spki = der_sequence(&[
-        sig_alg.clone(), // reuse sha256WithRSAEncryption (not ideal but AD accepts it)
-        // Actually SPKI needs rsaEncryption OID, not sha256WithRSA
-    ]);
     // SubjectPublicKeyInfo — already in SPKI format from to_public_key_der()
     tbs.extend_from_slice(pubkey_spki.as_ref());
 
-    // extensions [3] EXPLICIT SEQUENCE { SubjectAltName(dNSName=subject) }
-    let dns_name_tag = der_implicit_tag(2, subject.as_bytes()); // dNSName [2]
-    let san_value = der_sequence(&[dns_name_tag]);
-    let san_oid: &[u8] = &[0x55, 0x1d, 0x11]; // 2.5.29.17
+    // extensions [3] EXPLICIT SEQUENCE OF Extension
+    // Extension 1: SubjectAltName with UPN otherName (what PKINIT/certipy expects)
+    //   otherName [0] { type-id = 1.3.6.1.4.1.311.20.2.3 (szOID_NT_PRINCIPAL_NAME),
+    //                   value [0] EXPLICIT UTF8String(user@domain) }
+    let upn = format!("{}@{}", subject, domain);
+    // OID 1.3.6.1.4.1.311.20.2.3 = szOID_NT_PRINCIPAL_NAME
+    let upn_oid: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x14, 0x02, 0x03];
+    let other_name = der_implicit_tag_constructed(0, &[
+        der_oid(upn_oid),
+        der_context_tag(0, &der_utf8string(&upn)),
+    ].concat());
+    let san_value = der_sequence(&[other_name]);
+    let san_oid: &[u8] = &[0x55, 0x1d, 0x11]; // 2.5.29.17 subjectAltName
     let san_ext = der_sequence(&[der_oid(san_oid), der_octet_string(&san_value)]);
     let extensions = der_sequence(&[san_ext]);
     tbs.extend_from_slice(&der_context_tag(3, &extensions));
@@ -284,7 +287,7 @@ fn build_self_signed_cert(privkey: &RsaPrivateKey, subject: &str) -> Result<Vec<
     let signature: rsa::pkcs1v15::Signature = signing_key.sign(&tbs_der);
     let sig_bytes = signature.to_vec();
 
-    // Build Certificate: SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+    // Certificate: SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
     let cert = der_sequence(&[
         tbs_der,
         sig_alg,
@@ -409,6 +412,10 @@ fn der_context_tag(tag_num: u8, content: &[u8]) -> Vec<u8> {
 
 fn der_implicit_tag(tag_num: u8, content: &[u8]) -> Vec<u8> {
     der_tag(0x80 | tag_num, content)
+}
+
+fn der_implicit_tag_constructed(tag_num: u8, content: &[u8]) -> Vec<u8> {
+    der_tag(0xa0 | tag_num, content)
 }
 
 fn der_push_length(len: usize, out: &mut Vec<u8>) {
