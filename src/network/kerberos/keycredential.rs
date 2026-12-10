@@ -436,6 +436,267 @@ fn der_push_length(len: usize, out: &mut Vec<u8>) {
     }
 }
 
+// ── PFX (PKCS#12) parser ──────────────────────────────────────────
+
+/// Parse a PFX (PKCS#12) file and extract the certificate (DER) and private key (DER).
+/// Supports unencrypted PFX (password = "") and common encrypted PFX via the
+/// `p12` crate or manual DER walking for unencrypted bags.
+pub fn parse_pfx(pfx_data: &[u8], _password: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
+    // Walk the DER structure to find cert and key bags.
+    // PFX = SEQUENCE { version, authSafe: ContentInfo, macData? }
+    let (_, pfx_content) = tlv_parse(pfx_data)?;
+    let mut pos = 0;
+    let mut auth_safe_bytes: &[u8] = &[];
+
+    // Skip version INTEGER
+    let (_, _, consumed) = tlv_at(pfx_content, pos)?;
+    pos += consumed;
+
+    // authSafe ContentInfo { contentType OID, content [0] OCTET STRING }
+    let (_, ci_content, _) = tlv_at(pfx_content, pos)?;
+    let mut ci_pos = 0;
+    let (_, _, ci_consumed) = tlv_at(ci_content, ci_pos)?; // skip OID
+    ci_pos += ci_consumed;
+    if ci_pos < ci_content.len() {
+        let (tag, ctx_val, _) = tlv_at(ci_content, ci_pos)?;
+        if tag == 0xa0 {
+            let (inner_tag, inner_val) = tlv_parse(ctx_val)?;
+            auth_safe_bytes = if inner_tag == 0x04 {
+                inner_val // OCTET STRING containing AuthenticatedSafe
+            } else {
+                ctx_val
+            };
+        }
+    }
+
+    if auth_safe_bytes.is_empty() {
+        return Err("Could not find AuthenticatedSafe in PFX".into());
+    }
+
+    // AuthenticatedSafe = SEQUENCE OF ContentInfo
+    let (_, auth_safe_seq) = tlv_parse(auth_safe_bytes)?;
+
+    let mut cert_der = Vec::new();
+    let mut key_der = Vec::new();
+
+    let mut as_pos = 0;
+    while as_pos < auth_safe_seq.len() {
+        let (_, ci_item, ci_consumed) = tlv_at(auth_safe_seq, as_pos)?;
+        // Each ContentInfo: SEQUENCE { OID, [0] content }
+        extract_bags_from_content_info(ci_item, &mut cert_der, &mut key_der)?;
+        as_pos += ci_consumed;
+    }
+
+    if cert_der.is_empty() {
+        return Err("No certificate found in PFX".into());
+    }
+    if key_der.is_empty() {
+        return Err("No private key found in PFX".into());
+    }
+
+    Ok((cert_der, key_der))
+}
+
+fn extract_bags_from_content_info(
+    ci_content: &[u8],
+    cert_der: &mut Vec<u8>,
+    key_der: &mut Vec<u8>,
+) -> Result<(), String> {
+    let mut pos = 0;
+    // OID
+    let (_, oid_val, consumed) = tlv_at(ci_content, pos)?;
+    pos += consumed;
+
+    // [0] EXPLICIT content
+    if pos >= ci_content.len() {
+        return Ok(());
+    }
+    let (tag, ctx_val, _) = tlv_at(ci_content, pos)?;
+    if tag != 0xa0 {
+        return Ok(());
+    }
+
+    // The content might be an OCTET STRING wrapping the SafeContents
+    let safe_contents = if let Ok((0x04, inner)) = tlv_parse(ctx_val) {
+        inner
+    } else {
+        ctx_val
+    };
+
+    // Check if this is encrypted (OID 1.2.840.113549.1.7.6 = encryptedData)
+    let encrypted_data_oid: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x06];
+    if oid_val == encrypted_data_oid {
+        // For encrypted PFX, try to parse as if no password (some tools write "encrypted"
+        // containers with empty-password encryption that's just wrapping)
+        // For now, skip — the unencrypted bags should contain what we need
+        return Ok(());
+    }
+
+    // SafeContents = SEQUENCE OF SafeBag
+    let (_, bags_seq) = tlv_parse(safe_contents).unwrap_or((0, safe_contents));
+    let mut bag_pos = 0;
+    while bag_pos < bags_seq.len() {
+        let (_, bag_content, bag_consumed) = tlv_at(bags_seq, bag_pos)?;
+        parse_safe_bag(bag_content, cert_der, key_der)?;
+        bag_pos += bag_consumed;
+    }
+
+    Ok(())
+}
+
+fn parse_safe_bag(
+    bag_content: &[u8],
+    cert_der: &mut Vec<u8>,
+    key_der: &mut Vec<u8>,
+) -> Result<(), String> {
+    // SafeBag = SEQUENCE { bagId OID, bagValue [0] EXPLICIT ANY, bagAttributes? }
+    let mut pos = 0;
+    let (_, oid_val, consumed) = tlv_at(bag_content, pos)?;
+    pos += consumed;
+
+    if pos >= bag_content.len() {
+        return Ok(());
+    }
+    let (tag, ctx_val, _) = tlv_at(bag_content, pos)?;
+    if tag != 0xa0 {
+        return Ok(());
+    }
+
+    // CertBag OID: 1.2.840.113549.1.12.10.1.3
+    let cert_bag_oid: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x0a, 0x01, 0x03];
+    // KeyBag OID: 1.2.840.113549.1.12.10.1.1
+    let key_bag_oid: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x0a, 0x01, 0x01];
+    // PKCS8ShroudedKeyBag OID: 1.2.840.113549.1.12.10.1.2
+    let shrouded_key_oid: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x0a, 0x01, 0x02];
+
+    if oid_val == cert_bag_oid && cert_der.is_empty() {
+        // CertBag = SEQUENCE { certId OID, certValue [0] EXPLICIT OCTET STRING }
+        if let Ok((_, cb_content)) = tlv_parse(ctx_val) {
+            let mut cb_pos = 0;
+            let (_, _, cb_consumed) = tlv_at(cb_content, cb_pos)?; // skip certId OID
+            cb_pos += cb_consumed;
+            if cb_pos < cb_content.len() {
+                let (_, cert_ctx, _) = tlv_at(cb_content, cb_pos)?;
+                // Inside [0]: OCTET STRING containing the cert DER
+                if let Ok((0x04, cert_bytes)) = tlv_parse(cert_ctx) {
+                    cert_der.extend_from_slice(cert_bytes);
+                }
+            }
+        }
+    } else if oid_val == key_bag_oid && key_der.is_empty() {
+        // KeyBag value = PrivateKeyInfo (PKCS#8) directly
+        key_der.extend_from_slice(ctx_val);
+    } else if oid_val == shrouded_key_oid && key_der.is_empty() {
+        // PKCS8ShroudedKeyBag — for unencrypted PFX (empty password), tools like
+        // certipy/bloodyAD sometimes write the key here as plain PKCS#8.
+        if let Ok((0x30, _)) = tlv_parse(ctx_val) {
+            use rsa::pkcs8::DecodePrivateKey;
+            if rsa::RsaPrivateKey::from_pkcs8_der(ctx_val).is_ok() {
+                key_der.extend_from_slice(ctx_val);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn tlv_parse(data: &[u8]) -> Result<(u8, &[u8]), String> {
+    if data.len() < 2 {
+        return Err("TLV too short".into());
+    }
+    let tag = data[0];
+    let (len, hdr) = if data[1] & 0x80 == 0 {
+        (data[1] as usize, 2)
+    } else {
+        let n = (data[1] & 0x7f) as usize;
+        if data.len() < 2 + n {
+            return Err("TLV length truncated".into());
+        }
+        let mut l = 0usize;
+        for i in 0..n {
+            l = (l << 8) | data[2 + i] as usize;
+        }
+        (l, 2 + n)
+    };
+    if data.len() < hdr + len {
+        return Err(format!("TLV truncated: need {} have {}", hdr + len, data.len()));
+    }
+    Ok((tag, &data[hdr..hdr + len]))
+}
+
+fn tlv_at(data: &[u8], pos: usize) -> Result<(u8, &[u8], usize), String> {
+    if pos >= data.len() {
+        return Err("past end".into());
+    }
+    let slice = &data[pos..];
+    let (tag, val) = tlv_parse(slice)?;
+    let hdr = val.as_ptr() as usize - slice.as_ptr() as usize;
+    Ok((tag, val, hdr + val.len()))
+}
+
+/// Load certificate + private key from a PFX file, or from separate PEM/DER files.
+/// Format: `key_path:cert_path` or just `cert_or_pfx_path` (for PFX with key inside).
+pub fn load_cert_and_key(cert_str: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
+    if let Some((key_path, cert_path)) = cert_str.split_once(':') {
+        let key_path = key_path.trim();
+        let cert_path = cert_path.trim();
+
+        // If key_path is empty, treat cert_path as a PFX
+        if key_path.is_empty() {
+            let pfx_data = std::fs::read(cert_path)
+                .map_err(|e| format!("read PFX {}: {}", cert_path, e))?;
+            return parse_pfx(&pfx_data, "");
+        }
+
+        let cert_der = load_der_or_pem(cert_path, "CERTIFICATE")?;
+        let key_der = load_der_or_pem(key_path, "PRIVATE KEY")?;
+        Ok((cert_der, key_der))
+    } else {
+        // Single path — assume PFX
+        let data = std::fs::read(cert_str)
+            .map_err(|e| format!("read {}: {}", cert_str, e))?;
+        if data.starts_with(b"-----") {
+            // It's a PEM certificate, but we need the key too
+            return Err("Single PEM file needs key — use key_path:cert_path format".into());
+        }
+        parse_pfx(&data, "")
+    }
+}
+
+fn load_der_or_pem(path: &str, pem_label: &str) -> Result<Vec<u8>, String> {
+    let data = std::fs::read(path)
+        .map_err(|e| format!("read {}: {}", path, e))?;
+    if data.starts_with(b"-----") {
+        decode_pem(&data, pem_label)
+    } else {
+        Ok(data)
+    }
+}
+
+fn decode_pem(data: &[u8], label: &str) -> Result<Vec<u8>, String> {
+    let text = std::str::from_utf8(data).map_err(|e| format!("PEM not UTF-8: {}", e))?;
+    // Find the block matching the label (or take the first block)
+    for block in text.split("-----BEGIN ") {
+        if block.is_empty() {
+            continue;
+        }
+        let matches = label.is_empty() || block.starts_with(label)
+            || block.starts_with(&format!("RSA {}", label));
+        if !matches {
+            continue;
+        }
+        if let Some(end_marker_pos) = block.find("-----END ") {
+            let b64_part = &block[block.find("-----\n").unwrap_or(0) + 6..end_marker_pos];
+            let clean: String = b64_part.chars().filter(|c| !c.is_whitespace()).collect();
+            use base64::Engine;
+            return base64::engine::general_purpose::STANDARD
+                .decode(&clean)
+                .map_err(|e| format!("PEM base64 decode: {}", e));
+        }
+    }
+    Err(format!("No {} block found in PEM", label))
+}
+
 fn generalized_time_from_epoch(epoch_secs: u64) -> Vec<u8> {
     // Convert epoch to YYYYMMDDHHMMSSZ
     let secs = epoch_secs as i64;

@@ -27,6 +27,7 @@ descriptor layers are all implemented from scratch in Rust.
   - **Kerberos** (password) with GSSAPI sealing — both **RC4-HMAC (RFC 4757)**
     and **AES (RFC 4121 CFX)**, chosen automatically from the KDC's session key
   - **Pass-the-ticket** from an MIT ccache
+  - **Certificate / PKINIT** auth from PFX or PEM files (`-c key:cert` or `-c :file.pfx`)
   - **LDAPS / StartTLS**, simple bind
 - **Security descriptor engine** — binary SD parse/serialize, ACE manipulation
   for DCSync, GenericAll, RBCD and ownership changes.
@@ -61,6 +62,7 @@ echo 'alias rustyad="$(pwd)/target/release/rustyad"' >> ~/.zshrc
 | `-p, --password` | Password, **or** `LMHASH:NTHASH` for pass-the-hash |
 | `-d, --domain` | Domain (NetBIOS or FQDN) |
 | `-k, --kerberos` | Use Kerberos. `-k` alone = password→TGT; `-k=ccache=/path` = pass-the-ticket |
+| `-c, --certificate` | PKINIT auth. `:file.pfx` for PFX, `key.pem:cert.pem` for PEM files. Username auto-extracted from CN |
 | `-H, --host` | DC hostname (used as the SPN target for Kerberos) |
 | `-i, --dc-ip` | DC IP (when `--host` can't resolve) |
 | `-s, --secure` | `-s` LDAPS · `-ss` simple bind · `-sss` no signing |
@@ -145,6 +147,18 @@ rustyad -d <domain> -u <user> -H <dc-host> -i <dc-ip> \
 rustyad -d <domain> -u <user> -p ':<nthash>' \
         -H <dc-host> -i <dc-ip> get object <user>
 
+# Certificate / PKINIT auth (PFX — username extracted from CN)
+rustyad -d <domain> -H <dc-host> -i <dc-ip> \
+        -c :shadow_cred.pfx get writable
+
+# Certificate / PKINIT auth (separate PEM files)
+rustyad -d <domain> -H <dc-host> -i <dc-ip> \
+        -c privkey.pem:cert.pem get object <user>
+
+# Shadow credentials: write KeyCredentialLink + PKINIT + UnPAC-the-hash → NT hash
+rustyad -d <domain> -u <user> -p '<password>' \
+        -H <dc-host> -i <dc-ip> add shadow-credentials <target>
+
 # Create a computer (requires ms-DS-MachineAccountQuota > 0)
 rustyad -d <domain> -u <user> -p '<password>' \
         -H <dc-host> -i <dc-ip> add computer <name> '<computer-password>'
@@ -172,9 +186,7 @@ rustyad ... add dcsync <attacker>
 
 ## Not yet implemented
 
-- `add`/`remove shadow-credentials` (needs KeyCredentialLink + PKINIT)
 - `add`/`remove dns-record` (needs binary MS-DNSP record building)
-- Certificate / Schannel / PKINIT auth (`-c` is parsed but not yet wired into the bind)
 
 ---
 

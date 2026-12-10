@@ -96,6 +96,11 @@ impl AdLdapClient {
     }
 
     async fn bind(raw: &mut RawLdapClient, conf: &Config) -> Result<()> {
+        // Certificate (PKINIT) authentication
+        if let Some(ref cert_conf) = conf.certificate {
+            return Self::certificate_bind(raw, conf, cert_conf).await;
+        }
+
         // Kerberos authentication
         if conf.kerberos {
             return Self::kerberos_bind(raw, conf).await;
@@ -155,6 +160,56 @@ impl AdLdapClient {
         raw.simple_bind(&bind_dn, &conf.password)
             .await
             .map_err(|e| RustyAdError::Auth(e))?;
+        Ok(())
+    }
+
+    async fn certificate_bind(
+        raw: &mut RawLdapClient,
+        conf: &Config,
+        cert_conf: &crate::config::CertConfig,
+    ) -> Result<()> {
+        use crate::network::kerberos::{client as krb_client, keycredential, pkinit};
+
+        let cert_str = if let Some(ref kp) = cert_conf.key_path {
+            format!("{}:{}", kp, cert_conf.cert_path)
+        } else {
+            cert_conf.cert_path.clone()
+        };
+        debug!("Loading certificate from: {}", cert_str);
+
+        let (cert_der, key_der) = keycredential::load_cert_and_key(&cert_str)
+            .map_err(|e| RustyAdError::Auth(format!("load cert: {}", e)))?;
+
+        // Extract username from cert CN if not provided via -u
+        let username = if !conf.username.is_empty() {
+            conf.username.clone()
+        } else {
+            extract_cn_from_cert(&cert_der)
+                .ok_or_else(|| RustyAdError::Auth(
+                    "Cannot extract username from cert — pass -u <user>".into(),
+                ))?
+        };
+        debug!("Certificate auth as {}@{}", username, conf.domain);
+
+        let realm = conf.domain.to_uppercase();
+        debug!("PKINIT auth as {}@{}", username, realm);
+
+        let (tgt, _ccache_data, _cert_info) =
+            pkinit::get_tgt_pkinit(&cert_der, &key_der, &username, &conf.domain, &conf.dc_ip)
+                .await
+                .map_err(|e| RustyAdError::Auth(format!("PKINIT: {}", e)))?;
+
+        // Get service ticket for LDAP
+        let ldap_spn = format!("ldap/{}", conf.host);
+        debug!("Getting service ticket for {}", ldap_spn);
+        let st = krb_client::get_service_ticket(&tgt, &ldap_spn, &conf.dc_ip)
+            .await
+            .map_err(|e| RustyAdError::Auth(format!("TGS-REQ: {}", e)))?;
+
+        raw.kerberos_bind(&st)
+            .await
+            .map_err(|e| RustyAdError::Auth(format!("GSSAPI bind: {}", e)))?;
+
         Ok(())
     }
 
@@ -536,4 +591,106 @@ fn dn_to_domain(dn: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(".")
+}
+
+fn extract_cn_from_cert(cert_der: &[u8]) -> Option<String> {
+    // Walk the X.509 certificate DER to find the Subject CN.
+    // Certificate = SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+    // tbsCertificate = SEQUENCE { [0]version, serialNumber, signature, issuer, validity, subject, ... }
+    // subject = SEQUENCE OF SET OF SEQUENCE { OID, value }
+    // CN OID = 2.5.4.3 = 55 04 03
+    let cn_oid: &[u8] = &[0x55, 0x04, 0x03];
+
+    let content = parse_der_seq(cert_der)?;
+    let tbs = parse_der_seq(content)?;
+
+    // Walk tbsCertificate fields to find subject (5th or 6th field depending on version)
+    let mut pos = 0;
+
+    // [0] EXPLICIT version is optional — skip if present
+    if let Some((0xa0, _, consumed)) = der_tlv_at(tbs, pos) {
+        pos += consumed;
+    }
+
+    // Now: serialNumber(0), signatureAlgorithm(1), issuer(2), validity(3), subject(4)
+    let mut field_idx = 0;
+    while pos < tbs.len() {
+        let (_, val, consumed) = der_tlv_at(tbs, pos)?;
+        if field_idx == 4 {
+            return find_cn_in_name(val, cn_oid);
+        }
+        pos += consumed;
+        field_idx += 1;
+    }
+    None
+}
+
+fn find_cn_in_name(name_content: &[u8], cn_oid: &[u8]) -> Option<String> {
+    // name_content is already the content of the Name SEQUENCE (tag+len stripped by der_tlv_at)
+    // It contains SET OF SEQUENCE { OID, value }
+    let mut pos = 0;
+    while pos < name_content.len() {
+        let (_, set_val, consumed) = der_tlv_at(name_content, pos)?;
+        // Each SET contains SEQUENCE { OID, value }
+        if let Some(seq_content) = parse_der_seq(set_val) {
+            let mut sp = 0;
+            if let Some((_, oid_val, oid_consumed)) = der_tlv_at(seq_content, sp) {
+                if oid_val == cn_oid {
+                    sp += oid_consumed;
+                    if let Some((_, val, _)) = der_tlv_at(seq_content, sp) {
+                        return String::from_utf8(val.to_vec()).ok();
+                    }
+                }
+            }
+        }
+        pos += consumed;
+    }
+    None
+}
+
+fn parse_der_seq(data: &[u8]) -> Option<&[u8]> {
+    if data.len() < 2 || data[0] != 0x30 {
+        return None;
+    }
+    let (len, hdr) = der_read_len(data, 1)?;
+    if data.len() < hdr + len {
+        return None;
+    }
+    Some(&data[hdr..hdr + len])
+}
+
+fn der_tlv_at(data: &[u8], pos: usize) -> Option<(u8, &[u8], usize)> {
+    if pos >= data.len() {
+        return None;
+    }
+    let slice = &data[pos..];
+    if slice.len() < 2 {
+        return None;
+    }
+    let tag = slice[0];
+    let (len, hdr) = der_read_len(slice, 1)?;
+    if slice.len() < hdr + len {
+        return None;
+    }
+    Some((tag, &slice[hdr..hdr + len], hdr + len))
+}
+
+fn der_read_len(data: &[u8], offset: usize) -> Option<(usize, usize)> {
+    if offset >= data.len() {
+        return None;
+    }
+    let b = data[offset];
+    if b & 0x80 == 0 {
+        Some((b as usize, offset + 1))
+    } else {
+        let n = (b & 0x7f) as usize;
+        if data.len() < offset + 1 + n {
+            return None;
+        }
+        let mut len = 0usize;
+        for i in 0..n {
+            len = (len << 8) | data[offset + 1 + i] as usize;
+        }
+        Some((len, offset + 1 + n))
+    }
 }
