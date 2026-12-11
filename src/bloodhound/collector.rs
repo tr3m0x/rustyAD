@@ -154,9 +154,9 @@ impl<'a> BhCollector<'a> {
                 AdObjectType::CertTemplate => results.cert_templates.push(bh_obj),
                 AdObjectType::EnterpriseCA => results.enterprise_cas.push(bh_obj),
                 AdObjectType::RootCA => results.root_cas.push(bh_obj),
-                AdObjectType::AIACA => results.root_cas.push(bh_obj),
-                AdObjectType::NtAuthStore => results.root_cas.push(bh_obj),
-                AdObjectType::IssuancePolicy => results.cert_templates.push(bh_obj),
+                AdObjectType::AIACA => results.aia_cas.push(bh_obj),
+                AdObjectType::NtAuthStore => results.ntauth_stores.push(bh_obj),
+                AdObjectType::IssuancePolicy => results.issuance_policies.push(bh_obj),
                 _ => {}
             }
         }
@@ -174,6 +174,12 @@ impl<'a> BhCollector<'a> {
             self.resolve_contained_by(entry, obj_type, &mut results);
         }
 
+        let adcs_total = results.cert_templates.len()
+            + results.enterprise_cas.len()
+            + results.root_cas.len()
+            + results.aia_cas.len()
+            + results.ntauth_stores.len()
+            + results.issuance_policies.len();
         info!(
             "BH output: {} users, {} computers, {} groups, {} OUs, {} GPOs, {} domains, {} containers, {} sites, {} siteservers",
             results.users.len(),
@@ -186,6 +192,17 @@ impl<'a> BhCollector<'a> {
             results.sites.len(),
             results.siteservers.len(),
         );
+        if adcs_total > 0 {
+            info!(
+                "ADCS: {} certtemplates, {} enterprisecas, {} rootcas, {} aiacas, {} ntauthstores, {} issuancepolicies",
+                results.cert_templates.len(),
+                results.enterprise_cas.len(),
+                results.root_cas.len(),
+                results.aia_cas.len(),
+                results.ntauth_stores.len(),
+                results.issuance_policies.len(),
+            );
+        }
 
         Ok(results)
     }
@@ -634,6 +651,9 @@ pub struct BhResults {
     pub cert_templates: Vec<BhObject>,
     pub enterprise_cas: Vec<BhObject>,
     pub root_cas: Vec<BhObject>,
+    pub aia_cas: Vec<BhObject>,
+    pub ntauth_stores: Vec<BhObject>,
+    pub issuance_policies: Vec<BhObject>,
 }
 
 // ── Helpers ───────────────────────────────────────────────────────
@@ -644,8 +664,13 @@ fn classify_entry(entry: &RawSearchEntry) -> AdObjectType {
         .get("sAMAccountType")
         .and_then(|v| v.first())
         .and_then(|v| v.parse::<i64>().ok());
+    let flags = entry
+        .attrs
+        .get("flags")
+        .and_then(|v| v.first())
+        .and_then(|v| v.parse::<i64>().ok());
     let classes = entry.attrs.get("objectClass").cloned().unwrap_or_default();
-    AdObjectType::classify(sat, &classes, &entry.dn)
+    AdObjectType::classify(sat, &classes, &entry.dn, flags)
 }
 
 fn get_first_attr<'e>(entry: &'e RawSearchEntry, name: &str) -> Option<&'e str> {

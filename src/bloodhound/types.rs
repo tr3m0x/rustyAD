@@ -317,6 +317,7 @@ impl AdObjectType {
         sam_account_type: Option<i64>,
         object_class: &[String],
         dn: &str,
+        flags: Option<i64>,
     ) -> Self {
         let has_class = |c: &str| object_class.iter().any(|v| v.eq_ignore_ascii_case(c));
         let dn_upper = dn.to_uppercase();
@@ -357,6 +358,12 @@ impl AdObjectType {
             return Self::Ou;
         }
         if has_class("domain") || has_class("domainDNS") {
+            // DomainDnsZones and ForestDnsZones have domainDNS class but are not real domains
+            if dn_upper.starts_with("DC=DOMAINDNSZONES,")
+                || dn_upper.starts_with("DC=FORESTDNSZONES,")
+            {
+                return Self::Unknown;
+            }
             return Self::Domain;
         }
         if has_class("groupPolicyContainer") {
@@ -400,7 +407,11 @@ impl AdObjectType {
         if has_class("msPKI-Enterprise-Oid")
             && dn_upper.contains("CN=OID,CN=PUBLIC KEY SERVICES,")
         {
-            return Self::IssuancePolicy;
+            // flags=2 means issuance policy, flags=1 means application OID
+            if flags == Some(2) {
+                return Self::IssuancePolicy;
+            }
+            return Self::Unknown;
         }
 
         // Sites (from Configuration NC)
@@ -414,29 +425,56 @@ impl AdObjectType {
             return Self::SiteSubnet;
         }
 
-        // Container types — only "pure" containers (objectClass ⊆ known structural classes)
-        // This filters out infrastructure objects that inherit from container
-        // (nTFRSSettings, ipsecBase, fileLinkTracking, connectionPoint, etc.)
+        // Container types: objects whose objectClass includes "container" or known subclasses
+        // Filter out infrastructure objects that BH doesn't care about
         if has_class("container") || has_class("builtinDomain")
             || has_class("sitesContainer") || has_class("configuration")
         {
-            let dominated = object_class.iter().all(|c| {
+            // Reject classes that are container subclasses but not BH-relevant
+            let dominated = !object_class.iter().any(|c| {
                 let cl = c.to_lowercase();
                 matches!(
                     cl.as_str(),
-                    "top" | "container" | "builtindomain"
-                        | "configuration" | "sitescontainer"
+                    "ntfrssettings" | "ntfrsreplicaset"
+                        | "ipsecbase" | "ipsecfilter" | "ipsecpolicy"
+                        | "ipsecnegotiationpolicy" | "ipsecisakmppolicy" | "ipsecnfa"
+                        | "filelinktracking" | "linktrackvolentry"
+                        | "connectionpoint" | "serviceconnectionpoint"
+                        | "serviceadministrationpoint"
+                        | "dfsnamespace" | "ntdsservice" | "ntdsdsa"
+                        | "losttopentry" | "classstore"
+                        | "intellimirrorgroup" | "intellimirrorscp"
                 )
             });
             if !dominated {
                 return Self::Unknown;
             }
-            // Skip GUID-named children of CN=Operations,CN=ForestUpdates
-            if dn_upper.contains(",CN=OPERATIONS,CN=FORESTUPDATES,CN=CONFIGURATION,") {
+            // Skip CN=Builtin (builtinDomain — groups inside are already collected as groups)
+            if has_class("builtinDomain") {
+                return Self::Unknown;
+            }
+            // Skip GUID-named children of CN=Operations under ForestUpdates or DomainUpdates
+            if dn_upper.contains(",CN=OPERATIONS,CN=FORESTUPDATES,CN=CONFIGURATION,")
+                || dn_upper.contains(",CN=OPERATIONS,CN=DOMAINUPDATES,CN=SYSTEM,")
+            {
                 let cn_end = dn_upper.find(',').unwrap_or(0);
                 let cn = &dn_upper[3..cn_end]; // strip "CN="
                 if cn.len() == 36 && cn.chars().filter(|c| *c == '-').count() == 4 {
                     return Self::Unknown;
+                }
+            }
+            // Skip CN=DomainUpdates and CN=Operations,CN=DomainUpdates under CN=System
+            if dn_upper.contains("CN=DOMAINUPDATES,CN=SYSTEM,") {
+                return Self::Unknown;
+            }
+            // Skip GPO sub-containers (CN=Machine/CN=User under CN={GUID},CN=Policies,CN=System)
+            if dn_upper.contains(",CN=POLICIES,CN=SYSTEM,") {
+                // Count commas between start and CN=POLICIES — if > 1, it's a GPO child container
+                if let Some(pol_pos) = dn_upper.find(",CN=POLICIES,CN=SYSTEM,") {
+                    let prefix = &dn_upper[..pol_pos];
+                    if prefix.matches(',').count() >= 1 {
+                        return Self::Unknown;
+                    }
                 }
             }
             return Self::Container;

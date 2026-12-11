@@ -30,6 +30,25 @@ pub fn write_zip(results: &BhResults, output_path: &str) -> Result<()> {
     if !results.siteservers.is_empty() {
         write_collection(&mut zip, &options, &format!("{}_{}_siteservers.json", &now, "rustyad"), "siteservers", &results.siteservers)?;
     }
+    // ADCS
+    if !results.cert_templates.is_empty() {
+        write_collection(&mut zip, &options, &format!("{}_{}_certtemplates.json", &now, "rustyad"), "certtemplates", &results.cert_templates)?;
+    }
+    if !results.enterprise_cas.is_empty() {
+        write_collection(&mut zip, &options, &format!("{}_{}_enterprisecas.json", &now, "rustyad"), "enterprisecas", &results.enterprise_cas)?;
+    }
+    if !results.root_cas.is_empty() {
+        write_collection(&mut zip, &options, &format!("{}_{}_rootcas.json", &now, "rustyad"), "rootcas", &results.root_cas)?;
+    }
+    if !results.aia_cas.is_empty() {
+        write_collection(&mut zip, &options, &format!("{}_{}_aiacas.json", &now, "rustyad"), "aiacas", &results.aia_cas)?;
+    }
+    if !results.ntauth_stores.is_empty() {
+        write_collection(&mut zip, &options, &format!("{}_{}_ntauthstores.json", &now, "rustyad"), "ntauthstores", &results.ntauth_stores)?;
+    }
+    if !results.issuance_policies.is_empty() {
+        write_collection(&mut zip, &options, &format!("{}_{}_issuancepolicies.json", &now, "rustyad"), "issuancepolicies", &results.issuance_policies)?;
+    }
 
     zip.finish()?;
     info!("BloodHound ZIP written to {}", output_path);
