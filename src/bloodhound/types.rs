@@ -81,6 +81,10 @@ pub struct BhObject {
     // Domain specific
     #[serde(rename = "Trusts", skip_serializing_if = "Option::is_none")]
     pub trusts: Option<Vec<BhTrust>>,
+
+    // EnterpriseCA specific
+    #[serde(rename = "EnabledCertTemplates", skip_serializing_if = "Option::is_none")]
+    pub enabled_cert_templates: Option<Vec<BhMember>>,
 }
 
 // ── Properties bag (union of all type-specific properties) ────────
@@ -178,6 +182,72 @@ pub struct BhProperties {
     // OU
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocksinheritance: Option<bool>,
+
+    // ADCS CertTemplate
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certificatenameflag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enrollmentflag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enrolleesuppliessubject: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subjectaltrequireupn: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subjectaltrequiredns: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subjectaltrequiredomaindns: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subjectaltrequireemail: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subjectaltrequirespn: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subjectrequireemail: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requiresmanagerapproval: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nosecurityextension: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schemaversion: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub validityperiod: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub renewalperiod: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ekus: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certificateapplicationpolicy: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certificatepolicy: Option<Vec<String>>,
+    #[serde(rename = "issuancepolicies", skip_serializing_if = "Option::is_none")]
+    pub cert_issuancepolicies: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effectiveekus: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authenticationenabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorizedsignatures: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub applicationpolicies: Option<Vec<String>>,
+
+    // ADCS EnterpriseCA
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dnshostname: Option<String>,
+    #[serde(rename = "certchain", skip_serializing_if = "Option::is_none")]
+    pub cert_chain: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hasbasicconstraints: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub basicconstraintpathlength: Option<i64>,
+
+    // ADCS shared
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certthumbprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certname: Option<String>,
 }
 
 // ── Shared sub-types ──────────────────────────────────────────────

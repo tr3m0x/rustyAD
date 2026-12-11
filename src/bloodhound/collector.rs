@@ -9,7 +9,103 @@ use tracing::info;
 
 const PAGE_SIZE: i32 = 999;
 
+fn format_guid_le(raw: &[u8]) -> String {
+    if raw.len() != 16 {
+        return hex::encode(raw);
+    }
+    // Microsoft GUID: first 3 groups are little-endian
+    format!(
+        "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+        raw[3], raw[2], raw[1], raw[0],
+        raw[5], raw[4],
+        raw[7], raw[6],
+        raw[8], raw[9],
+        raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    )
+}
+
 // SD_FLAGS: OWNER (1) + GROUP (2) + DACL (4) = 7, matching bloodyAD
+fn pki_cert_name_flags(value: u64) -> String {
+    let flags: &[(u64, &str)] = &[
+        (0x00000001, "ENROLLEE_SUPPLIES_SUBJECT"),
+        (0x00000002, "ADD_EMAIL"),
+        (0x00000004, "ADD_OBJ_GUID"),
+        (0x00000008, "OLD_CERT_SUPPLIES_SUBJECT_AND_ALT_NAME"),
+        (0x00000100, "ADD_DIRECTORY_PATH"),
+        (0x00010000, "ENROLLEE_SUPPLIES_SUBJECT_ALT_NAME"),
+        (0x00400000, "SUBJECT_ALT_REQUIRE_DOMAIN_DNS"),
+        (0x00800000, "SUBJECT_ALT_REQUIRE_SPN"),
+        (0x01000000, "SUBJECT_ALT_REQUIRE_DIRECTORY_GUID"),
+        (0x02000000, "SUBJECT_ALT_REQUIRE_UPN"),
+        (0x04000000, "SUBJECT_ALT_REQUIRE_EMAIL"),
+        (0x08000000, "SUBJECT_ALT_REQUIRE_DNS"),
+        (0x10000000, "SUBJECT_REQUIRE_DNS_AS_CN"),
+        (0x20000000, "SUBJECT_REQUIRE_EMAIL"),
+        (0x40000000, "SUBJECT_REQUIRE_COMMON_NAME"),
+        (0x80000000, "SUBJECT_REQUIRE_DIRECTORY_PATH"),
+    ];
+    flags.iter()
+        .filter(|(bit, _)| value & bit != 0)
+        .map(|(_, name)| *name)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn pki_enrollment_flags(value: u64) -> String {
+    let flags: &[(u64, &str)] = &[
+        (0x00000001, "INCLUDE_SYMMETRIC_ALGORITHMS"),
+        (0x00000002, "PEND_ALL_REQUESTS"),
+        (0x00000004, "PUBLISH_TO_KRA_CONTAINER"),
+        (0x00000008, "PUBLISH_TO_DS"),
+        (0x00000010, "AUTO_ENROLLMENT_CHECK_USER_DS_CERTIFICATE"),
+        (0x00000020, "AUTO_ENROLLMENT"),
+        (0x00000040, "PREVIOUS_APPROVAL_VALIDATE_REENROLLMENT"),
+        (0x00000080, "CT_FLAG_DOMAIN_AUTHENTICATION_NOT_REQUIRED"),
+        (0x00000100, "USER_INTERACTION_REQUIRED"),
+        (0x00000200, "ADD_TEMPLATE_NAME"),
+        (0x00000400, "REMOVE_INVALID_CERTIFICATE_FROM_PERSONAL_STORE"),
+        (0x00000800, "ALLOW_ENROLL_ON_BEHALF_OF"),
+        (0x00001000, "ADD_OCSP_NOCHECK"),
+        (0x00002000, "ENABLE_KEY_REUSE_ON_NT_TOKEN_KEYSET_STORAGE_FULL"),
+        (0x00004000, "NOREVOCATIONINFOINISSUEDCERTS"),
+        (0x00008000, "INCLUDE_BASIC_CONSTRAINTS_FOR_EE_CERTS"),
+        (0x00010000, "ALLOW_PREVIOUS_APPROVAL_KEYBASEDRENEWAL_VALIDATE_REENROLLMENT"),
+        (0x00020000, "ISSUANCE_POLICIES_FROM_REQUEST"),
+        (0x00040000, "SKIP_AUTO_RENEWAL"),
+        (0x00080000, "NO_SECURITY_EXTENSION"),
+    ];
+    flags.iter()
+        .filter(|(bit, _)| value & bit != 0)
+        .map(|(_, name)| *name)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn filetime_span_to_string(raw: &[u8]) -> String {
+    if raw.len() < 8 { return String::new(); }
+    let ticks = i64::from_le_bytes([raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]]);
+    let abs_ticks = ticks.unsigned_abs();
+    let total_seconds = abs_ticks / 10_000_000;
+    let hours = total_seconds / 3600;
+    let days = total_seconds / 86400;
+    let weeks = days / 7;
+    let years = days / 365;
+    let rem_days = days % 365;
+    if years > 0 && rem_days == 0 {
+        if years == 1 { "1 year".into() } else { format!("{} years", years) }
+    } else if years > 0 {
+        if years == 1 { format!("1 year, {} days", rem_days) } else { format!("{} years, {} days", years, rem_days) }
+    } else if weeks > 0 && days % 7 == 0 {
+        if weeks == 1 { "1 week".into() } else { format!("{} weeks", weeks) }
+    } else if days > 0 {
+        if days == 1 { "1 day".into() } else { format!("{} days", days) }
+    } else if hours > 0 {
+        if hours == 1 { "1 hour".into() } else { format!("{} hours", hours) }
+    } else {
+        "0 hours".into()
+    }
+}
+
 fn sd_flags_control() -> LdapControl {
     let value = ber::encode_sequence(&[ber::encode_integer(7)]);
     LdapControl::new("1.2.840.113556.1.4.801", true, Some(value))
@@ -164,15 +260,21 @@ impl<'a> BhCollector<'a> {
         // Phase 2b: add synthetic well-known SID objects for ACE resolution
         self.add_synthetic_principals(&mut results);
 
-        // Phase 3: resolve group members
+        // Phase 3: resolve group members (explicit "member" attribute)
         for (_, entry) in &classified {
             self.resolve_group_members(entry, &mut results);
         }
+
+        // Phase 3b: add users/computers to their primary group
+        self.resolve_primary_group_members(&classified, &mut results);
 
         // Phase 4: resolve container child objects
         for (obj_type, entry) in &classified {
             self.resolve_contained_by(entry, obj_type, &mut results);
         }
+
+        // Phase 5: resolve EnterpriseCA enabled cert templates
+        self.resolve_enabled_cert_templates(&classified, &mut results);
 
         let adcs_total = results.cert_templates.len()
             + results.enterprise_cas.len()
@@ -220,10 +322,10 @@ impl<'a> BhCollector<'a> {
             }
         }
 
-        // Non-SID objects use objectGUID
+        // Non-SID objects use objectGUID (formatted as dashed LE GUID)
         if !self.dn_to_sid.contains_key(&dn) {
-            if let Some(guid) = entry.attrs.get("objectGUID").and_then(|v| v.first()) {
-                self.dn_to_sid.insert(dn.clone(), guid.clone());
+            if let Some(guid_bytes) = entry.bin_attrs.get("objectGUID").and_then(|v| v.first()) {
+                self.dn_to_sid.insert(dn.clone(), format_guid_le(guid_bytes));
             }
         }
 
@@ -247,14 +349,18 @@ impl<'a> BhCollector<'a> {
         let entry_type_label = obj_type.bh_label();
         let domain_upper = self.domain_fqdn.to_uppercase();
 
-        // Object identifier: SID for security principals, objectGUID for others
+        // Object identifier: SID for security principals, objectGUID (LE dashed) for others
         let object_id = entry
             .bin_attrs
             .get("objectSid")
             .and_then(|v| v.first())
             .and_then(|b| Sid::from_bytes(b).ok())
             .map(|s| s.to_string())
-            .or_else(|| get("objectGUID"))
+            .or_else(|| {
+                entry.bin_attrs.get("objectGUID")
+                    .and_then(|v| v.first())
+                    .map(|b| format_guid_le(b))
+            })
             .unwrap_or_default();
 
         // Build principal name
@@ -274,6 +380,11 @@ impl<'a> BhCollector<'a> {
                 format!("{}@{}", cn.to_uppercase(), domain_upper)
             }
             AdObjectType::Domain => domain_upper.clone(),
+            AdObjectType::CertTemplate | AdObjectType::EnterpriseCA | AdObjectType::RootCA
+            | AdObjectType::AIACA | AdObjectType::NtAuthStore | AdObjectType::IssuancePolicy => {
+                let cn = get("name").or_else(|| get("cn")).unwrap_or(sam.clone());
+                format!("{}@{}", cn.to_uppercase(), domain_upper)
+            }
             _ => format!("{}@{}", sam.to_uppercase(), domain_upper),
         };
 
@@ -329,14 +440,10 @@ impl<'a> BhCollector<'a> {
             .map(|sd| parse_sd_to_aces(sd, entry_type_label, has_laps, acl_ctx))
             .unwrap_or((Vec::new(), false));
 
-        // Primary group SID
+        // Primary group SID = domain SID + "-" + primaryGroupID
         let primary_group_sid = get("primaryGroupID")
             .and_then(|v| v.parse::<u32>().ok())
-            .map(|rid| {
-                let mut parts: Vec<&str> = self.domain_sid.split('-').collect();
-                parts.pop();
-                format!("{}-{}", parts.join("-"), rid)
-            });
+            .map(|rid| format!("{}-{}", self.domain_sid, rid));
 
         // ContainedBy (parent)
         let contained_by = self.resolve_parent(dn);
@@ -388,6 +495,38 @@ impl<'a> BhCollector<'a> {
             }
         });
 
+        // ADCS cert template properties
+        let is_cert_template = *obj_type == AdObjectType::CertTemplate;
+        let cert_name_flag_raw = get("msPKI-Certificate-Name-Flag")
+            .and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let cert_enrollment_flag_raw = get("msPKI-Enrollment-Flag")
+            .and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let cert_name_flag = if is_cert_template { Some(pki_cert_name_flags(cert_name_flag_raw)) } else { None };
+        let enrollment_flag = if is_cert_template { Some(pki_enrollment_flags(cert_enrollment_flag_raw)) } else { None };
+        let schema_version = if is_cert_template {
+            get("msPKI-Template-Schema-Version").and_then(|v| v.parse::<i64>().ok())
+        } else { None };
+        let ekus: Vec<String> = if is_cert_template { get_all("pKIExtendedKeyUsage") } else { Vec::new() };
+        let cert_app_policy: Vec<String> = if is_cert_template { get_all("msPKI-Certificate-Application-Policy") } else { Vec::new() };
+        let effective_ekus = if is_cert_template {
+            let sv = schema_version.unwrap_or(1);
+            if sv == 1 && !ekus.is_empty() {
+                ekus.clone()
+            } else {
+                cert_app_policy.clone()
+            }
+        } else { Vec::new() };
+        let auth_oids = ["1.3.6.1.5.5.7.3.2", "1.3.6.1.5.2.3.4", "1.3.6.1.4.1.311.20.2.2", "2.5.29.37.0"];
+        let auth_enabled = if is_cert_template {
+            Some(effective_ekus.iter().any(|e| auth_oids.contains(&e.as_str())) || effective_ekus.is_empty())
+        } else { None };
+        let validity_period = if is_cert_template {
+            entry.bin_attrs.get("pKIExpirationPeriod").and_then(|v| v.first()).map(|b| filetime_span_to_string(b))
+        } else { None };
+        let renewal_period = if is_cert_template {
+            entry.bin_attrs.get("pKIOverlapPeriod").and_then(|v| v.first()).map(|b| filetime_span_to_string(b))
+        } else { None };
+
         // Build properties
         let properties = BhProperties {
             domain: Some(domain_upper.clone()),
@@ -422,6 +561,38 @@ impl<'a> BhCollector<'a> {
             functionallevel: func_level,
             gpc_path,
             blocksinheritance: blocks,
+            // ADCS CertTemplate
+            certificatenameflag: cert_name_flag.clone(),
+            enrollmentflag: enrollment_flag.clone(),
+            enrolleesuppliessubject: if is_cert_template { Some(cert_name_flag.as_deref().unwrap_or("").contains("ENROLLEE_SUPPLIES_SUBJECT")) } else { None },
+            subjectaltrequireupn: if is_cert_template { Some(cert_name_flag.as_deref().unwrap_or("").contains("SUBJECT_ALT_REQUIRE_UPN")) } else { None },
+            subjectaltrequiredns: if is_cert_template { Some(cert_name_flag.as_deref().unwrap_or("").contains("SUBJECT_ALT_REQUIRE_DNS")) } else { None },
+            subjectaltrequiredomaindns: if is_cert_template { Some(cert_name_flag.as_deref().unwrap_or("").contains("SUBJECT_ALT_REQUIRE_DOMAIN_DNS")) } else { None },
+            subjectaltrequireemail: if is_cert_template { Some(cert_name_flag.as_deref().unwrap_or("").contains("SUBJECT_ALT_REQUIRE_EMAIL")) } else { None },
+            subjectaltrequirespn: if is_cert_template { Some(cert_name_flag.as_deref().unwrap_or("").contains("SUBJECT_ALT_REQUIRE_SPN")) } else { None },
+            subjectrequireemail: if is_cert_template { Some(cert_name_flag.as_deref().unwrap_or("").contains("SUBJECT_REQUIRE_EMAIL")) } else { None },
+            requiresmanagerapproval: if is_cert_template { Some(enrollment_flag.as_deref().unwrap_or("").contains("PEND_ALL_REQUESTS")) } else { None },
+            nosecurityextension: if is_cert_template { Some(enrollment_flag.as_deref().unwrap_or("").contains("NO_SECURITY_EXTENSION")) } else { None },
+            schemaversion: schema_version,
+            oid: if is_cert_template { get("msPKI-Cert-Template-OID") } else { None },
+            validityperiod: validity_period,
+            renewalperiod: renewal_period,
+            ekus: if is_cert_template && !ekus.is_empty() { Some(ekus) } else { None },
+            certificateapplicationpolicy: if is_cert_template && !cert_app_policy.is_empty() { Some(cert_app_policy) } else { None },
+            certificatepolicy: if is_cert_template { let v = get_all("msPKI-Certificate-Policy"); if !v.is_empty() { Some(v) } else { None } } else { None },
+            cert_issuancepolicies: if is_cert_template { let v = get_all("msPKI-RA-Policies"); if !v.is_empty() { Some(v) } else { None } } else { None },
+            effectiveekus: if is_cert_template && !effective_ekus.is_empty() { Some(effective_ekus) } else { None },
+            authenticationenabled: auth_enabled,
+            authorizedsignatures: if is_cert_template { get("msPKI-RA-Signature").and_then(|v| v.parse::<i64>().ok()) } else { None },
+            applicationpolicies: if is_cert_template { let v = get_all("msPKI-RA-Application-Policies"); if !v.is_empty() { Some(v) } else { None } } else { None },
+            // ADCS CA properties
+            caname: if matches!(obj_type, AdObjectType::EnterpriseCA | AdObjectType::RootCA) { get("cn") } else { None },
+            dnshostname: if *obj_type == AdObjectType::EnterpriseCA { get("dNSHostName") } else { None },
+            cert_chain: None,
+            hasbasicconstraints: None,
+            basicconstraintpathlength: None,
+            certthumbprint: None,
+            certname: None,
             ..Default::default()
         };
 
@@ -533,6 +704,85 @@ impl<'a> BhCollector<'a> {
                 });
             }
             group.members = Some(member_list);
+        }
+    }
+
+    fn resolve_enabled_cert_templates(&self, classified: &[(AdObjectType, RawSearchEntry)], results: &mut BhResults) {
+        // Build name→GUID map from cert templates (bare name, case-insensitive)
+        let mut name_to_guid: HashMap<String, String> = HashMap::new();
+        for ct in &results.cert_templates {
+            let full_name = ct.properties.name.as_deref().unwrap_or("");
+            let bare_name = full_name.rsplit_once('@').map_or(full_name, |(n, _)| n);
+            name_to_guid.insert(bare_name.to_uppercase(), ct.object_identifier.clone());
+        }
+
+        // For each EnterpriseCA entry, read certificateTemplates and resolve to GUIDs
+        for (obj_type, entry) in classified {
+            if *obj_type != AdObjectType::EnterpriseCA {
+                continue;
+            }
+            let ca_sid = entry.bin_attrs.get("objectGUID")
+                .and_then(|v| v.first())
+                .map(|b| format_guid_le(b))
+                .unwrap_or_default();
+
+            // certificateTemplates can be multi-valued or semicolon-separated
+            let raw_vals = entry.attrs.get("certificateTemplates").cloned().unwrap_or_default();
+            let mut enabled = Vec::new();
+            for val in &raw_vals {
+                for tname in val.split(';') {
+                    let tname = tname.trim();
+                    if tname.is_empty() { continue; }
+                    if let Some(guid) = name_to_guid.get(&tname.to_uppercase()) {
+                        enabled.push(BhMember {
+                            object_identifier: guid.clone(),
+                            object_type: Some("CertTemplate".into()),
+                        });
+                    }
+                }
+            }
+
+            if let Some(ca) = results.enterprise_cas.iter_mut().find(|c| c.object_identifier == ca_sid) {
+                ca.enabled_cert_templates = Some(enabled);
+            }
+        }
+    }
+
+    fn resolve_primary_group_members(&self, classified: &[(AdObjectType, RawSearchEntry)], results: &mut BhResults) {
+        // Build a map of group SID -> index in results.groups (owned keys)
+        let group_idx: HashMap<String, usize> = results.groups.iter().enumerate()
+            .map(|(i, g)| (g.object_identifier.clone(), i))
+            .collect();
+
+        for (obj_type, entry) in classified {
+            if !matches!(obj_type, AdObjectType::User | AdObjectType::Computer) {
+                continue;
+            }
+            let pg_rid = match entry.attrs.get("primaryGroupID").and_then(|v| v.first()) {
+                Some(v) => v.clone(),
+                None => continue,
+            };
+            let pg_sid = format!("{}-{}", self.domain_sid, pg_rid);
+            let member_sid = entry.bin_attrs.get("objectSid")
+                .and_then(|v| v.first())
+                .and_then(|b| Sid::from_bytes(b).ok())
+                .map(|s| s.to_string());
+            let member_sid = match member_sid {
+                Some(s) => s,
+                None => continue,
+            };
+            let member_type = obj_type.bh_label().to_string();
+
+            if let Some(&idx) = group_idx.get(&pg_sid) {
+                if let Some(ref mut members) = results.groups[idx].members {
+                    if !members.iter().any(|m| m.object_identifier == member_sid) {
+                        members.push(BhMember {
+                            object_identifier: member_sid,
+                            object_type: Some(member_type),
+                        });
+                    }
+                }
+            }
         }
     }
 
