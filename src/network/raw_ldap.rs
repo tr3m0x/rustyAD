@@ -240,7 +240,7 @@ impl RawLdapClient {
             let len = u32::from_be_bytes(len_buf) as usize;
             debug!("SASL recv: len_bytes={:02x}{:02x}{:02x}{:02x} len={}",
                    len_buf[0], len_buf[1], len_buf[2], len_buf[3], len);
-            if len > 1_000_000 {
+            if len > 16_777_216 {
                 return Err(format!("SASL length too large: {} — likely framing error", len));
             }
             let mut data = vec![0u8; len];
@@ -835,12 +835,15 @@ impl RawLdapClient {
     }
 
     fn extract_paged_cookie(val: &[u8]) -> Result<Vec<u8>, String> {
-        // val is an OCTET STRING wrapping a SEQUENCE { size INTEGER, cookie OCTET STRING }
-        let elems = decode_elements(val)?;
-        if elems.len() < 2 {
+        // val is a SEQUENCE { size INTEGER, cookie OCTET STRING }
+        // First decode the outer SEQUENCE element
+        let (seq_elem, _) = decode_element(val)?;
+        // Then decode its children (INTEGER + OCTET STRING)
+        let children = decode_elements(&seq_elem.data)?;
+        if children.len() < 2 {
             return Ok(Vec::new());
         }
-        let cookie = &elems[1].data;
+        let cookie = &children[1].data;
         if cookie.is_empty() {
             Ok(Vec::new())
         } else {

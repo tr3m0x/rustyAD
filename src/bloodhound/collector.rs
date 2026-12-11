@@ -76,20 +76,38 @@ impl<'a> BhCollector<'a> {
             "msDS-User-Account-Control-Computed",
         ];
 
-        let controls = vec![sd_flags_control(), show_deleted_control()];
+        // Collect from all naming contexts (order: Domain, Configuration, DomainDns, ForestDns)
+        // Skip Schema NC — all attributeSchema/classSchema objects are classified as Schema→skip
+        let mut naming_contexts: Vec<String> = Vec::new();
+        naming_contexts.push(self.domain_nc.clone());
+        naming_contexts.push(self.ldap.config_nc.clone());
+        for nc in &self.ldap.app_ncs {
+            naming_contexts.push(nc.clone());
+        }
 
-        let entries: Vec<RawSearchEntry> = self.ldap
-            .paged_search(
-                &self.domain_nc,
+        let mut entries: Vec<RawSearchEntry> = Vec::new();
+        for nc in &naming_contexts {
+            let controls = vec![sd_flags_control(), show_deleted_control()];
+            info!("Collecting from: {}", nc);
+            match self.ldap.paged_search(
+                nc,
                 "(objectClass=*)",
                 LdapScope::Subtree,
-                attrs,
+                attrs.clone(),
                 controls,
                 PAGE_SIZE,
-            )
-            .await?;
+            ).await {
+                Ok(nc_entries) => {
+                    info!("  {} entries from {}", nc_entries.len(), nc);
+                    entries.extend(nc_entries);
+                }
+                Err(e) => {
+                    info!("  Skipping {} ({})", nc, e);
+                }
+            }
+        }
 
-        info!("Collected {} raw entries", entries.len());
+        info!("Collected {} raw entries total", entries.len());
 
         // Phase 1: classify and build caches
         let mut classified: Vec<(AdObjectType, RawSearchEntry)> = Vec::new();
@@ -110,6 +128,10 @@ impl<'a> BhCollector<'a> {
         let mut results = BhResults::default();
 
         for (obj_type, entry) in &classified {
+            // Skip schema objects and unknowns
+            if matches!(obj_type, AdObjectType::Schema | AdObjectType::Unknown) {
+                continue;
+            }
             let bh_obj = self.build_bh_object(entry, obj_type, &acl_ctx);
             match obj_type {
                 AdObjectType::User => results.users.push(bh_obj),
@@ -118,17 +140,29 @@ impl<'a> BhCollector<'a> {
                 AdObjectType::Ou => results.ous.push(bh_obj),
                 AdObjectType::Gpo => results.gpos.push(bh_obj),
                 AdObjectType::Domain => results.domains.push(bh_obj),
-                AdObjectType::Container | AdObjectType::ForeignSecurityPrincipal => {
+                AdObjectType::Container => {
                     results.containers.push(bh_obj);
                 }
+                AdObjectType::ForeignSecurityPrincipal => {
+                    // Skip individual FSPs — only the parent container
+                    // (CN=ForeignSecurityPrincipals) matters for BH graph
+                }
                 AdObjectType::Trust => results.domains.push(bh_obj),
-                // Future ADCS types
+                AdObjectType::Site => results.sites.push(bh_obj),
+                AdObjectType::SiteServer => results.siteservers.push(bh_obj),
+                AdObjectType::SiteSubnet => results.sitesubnets.push(bh_obj),
                 AdObjectType::CertTemplate => results.cert_templates.push(bh_obj),
                 AdObjectType::EnterpriseCA => results.enterprise_cas.push(bh_obj),
                 AdObjectType::RootCA => results.root_cas.push(bh_obj),
+                AdObjectType::AIACA => results.root_cas.push(bh_obj),
+                AdObjectType::NtAuthStore => results.root_cas.push(bh_obj),
+                AdObjectType::IssuancePolicy => results.cert_templates.push(bh_obj),
                 _ => {}
             }
         }
+
+        // Phase 2b: add synthetic well-known SID objects for ACE resolution
+        self.add_synthetic_principals(&mut results);
 
         // Phase 3: resolve group members
         for (_, entry) in &classified {
@@ -141,7 +175,7 @@ impl<'a> BhCollector<'a> {
         }
 
         info!(
-            "BH output: {} users, {} computers, {} groups, {} OUs, {} GPOs, {} domains, {} containers",
+            "BH output: {} users, {} computers, {} groups, {} OUs, {} GPOs, {} domains, {} containers, {} sites, {} siteservers",
             results.users.len(),
             results.computers.len(),
             results.groups.len(),
@@ -149,6 +183,8 @@ impl<'a> BhCollector<'a> {
             results.gpos.len(),
             results.domains.len(),
             results.containers.len(),
+            results.sites.len(),
+            results.siteservers.len(),
         );
 
         Ok(results)
@@ -406,6 +442,49 @@ impl<'a> BhCollector<'a> {
         }
     }
 
+    fn add_synthetic_principals(&self, results: &mut BhResults) {
+        let domain_upper = self.domain_fqdn.to_uppercase();
+        let synthetic_groups: &[(&str, &str)] = &[
+            ("S-1-1-0", "EVERYONE"),
+            ("S-1-5-4", "INTERACTIVE"),
+            ("S-1-5-9", "ENTERPRISE DOMAIN CONTROLLERS"),
+            ("S-1-5-11", "AUTHENTICATED USERS"),
+            ("S-1-5-15", "THIS ORGANIZATION"),
+        ];
+        for (sid, name) in synthetic_groups {
+            if results.groups.iter().any(|g| g.object_identifier == *sid) {
+                continue;
+            }
+            results.groups.push(BhObject {
+                object_identifier: sid.to_string(),
+                properties: BhProperties {
+                    domain: Some(domain_upper.clone()),
+                    name: Some(format!("{}@{}", name, domain_upper)),
+                    domainsid: Some(self.domain_sid.clone()),
+                    highvalue: Some(false),
+                    ..Default::default()
+                },
+                members: Some(Vec::new()),
+                ..Default::default()
+            });
+        }
+        // NT AUTHORITY as a synthetic user
+        let nt_sid = "S-1-5-20";
+        if !results.users.iter().any(|u| u.object_identifier == nt_sid) {
+            results.users.push(BhObject {
+                object_identifier: nt_sid.to_string(),
+                properties: BhProperties {
+                    domain: Some(domain_upper.clone()),
+                    name: Some(format!("NT AUTHORITY@{}", domain_upper)),
+                    domainsid: Some(self.domain_sid.clone()),
+                    highvalue: Some(false),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        }
+    }
+
     fn resolve_group_members(&self, entry: &RawSearchEntry, results: &mut BhResults) {
         let obj_classes = entry.attrs.get("objectClass").cloned().unwrap_or_default();
         if !obj_classes.iter().any(|c| c.eq_ignore_ascii_case("group")) {
@@ -547,7 +626,11 @@ pub struct BhResults {
     pub gpos: Vec<BhObject>,
     pub domains: Vec<BhObject>,
     pub containers: Vec<BhObject>,
-    // Future ADCS
+    // Sites
+    pub sites: Vec<BhObject>,
+    pub siteservers: Vec<BhObject>,
+    pub sitesubnets: Vec<BhObject>,
+    // ADCS
     pub cert_templates: Vec<BhObject>,
     pub enterprise_cas: Vec<BhObject>,
     pub root_cas: Vec<BhObject>,

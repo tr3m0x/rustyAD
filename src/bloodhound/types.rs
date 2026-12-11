@@ -281,11 +281,11 @@ impl AdObjectType {
             Self::AIACA => "aiacas",
             Self::NtAuthStore => "ntauthstores",
             Self::IssuancePolicy => "issuancepolicies",
-            Self::Schema => "containers",
-            Self::Site => "containers",
-            Self::SiteServer => "containers",
-            Self::SiteSubnet => "containers",
-            Self::Unknown => "containers",
+            Self::Schema => "skip",
+            Self::Site => "sites",
+            Self::SiteServer => "siteservers",
+            Self::SiteSubnet => "sitesubnets",
+            Self::Unknown => "skip",
         }
     }
 
@@ -300,6 +300,15 @@ impl AdObjectType {
             Self::Container => "Container",
             Self::Trust => "Domain",
             Self::ForeignSecurityPrincipal => "Group",
+            Self::Site => "Site",
+            Self::SiteServer => "SiteServer",
+            Self::SiteSubnet => "SiteSubnet",
+            Self::CertTemplate => "CertTemplate",
+            Self::EnterpriseCA => "EnterpriseCA",
+            Self::RootCA => "RootCA",
+            Self::AIACA => "AIACA",
+            Self::NtAuthStore => "NtAuthStore",
+            Self::IssuancePolicy => "IssuancePolicy",
             _ => "Base",
         }
     }
@@ -310,89 +319,127 @@ impl AdObjectType {
         dn: &str,
     ) -> Self {
         let has_class = |c: &str| object_class.iter().any(|v| v.eq_ignore_ascii_case(c));
+        let dn_upper = dn.to_uppercase();
 
-        if let Some(sat) = sam_account_type {
-            match sat {
-                // Groups
-                268435456 | 268435457 | 536870912 | 536870913 => return Self::Group,
-                // User / service accounts
-                805306368 => {
-                    if has_class("computer") {
-                        return Self::Computer;
-                    }
-                    if has_class("msDS-GroupManagedServiceAccount")
-                        || has_class("msDS-ManagedServiceAccount")
-                    {
-                        return Self::User;
-                    }
-                    return Self::User;
-                }
-                // Computer
-                805306369 => return Self::Computer,
-                // Trust account
-                805306370 => return Self::Trust,
-                _ => {}
-            }
-        }
-
-        // Fallback to objectClass
-        if has_class("computer") {
-            return Self::Computer;
-        }
-        if has_class("group") {
-            return Self::Group;
-        }
-        if has_class("person") || has_class("user") {
-            return Self::User;
-        }
+        // Managed service accounts → User (before computer check, matches RustHound)
         if has_class("msDS-GroupManagedServiceAccount")
             || has_class("msDS-ManagedServiceAccount")
         {
             return Self::User;
         }
+
+        if let Some(sat) = sam_account_type {
+            match sat {
+                268435456 | 268435457 | 536870912 | 536870913 => return Self::Group,
+                805306368 => {
+                    if has_class("computer") {
+                        return Self::Computer;
+                    }
+                    return Self::User;
+                }
+                805306369 => return Self::Computer,
+                805306370 => return Self::Trust,
+                _ => {}
+            }
+        }
+
+        // objectClass-based classification (order matches RustHound)
+        if has_class("person") && has_class("user") && !has_class("computer") && !has_class("group") {
+            return Self::User;
+        }
+        if has_class("group") {
+            return Self::Group;
+        }
+        if has_class("computer") {
+            return Self::Computer;
+        }
         if has_class("organizationalUnit") {
             return Self::Ou;
-        }
-        if has_class("groupPolicyContainer") {
-            return Self::Gpo;
         }
         if has_class("domain") || has_class("domainDNS") {
             return Self::Domain;
         }
-        if has_class("trustedDomain") {
-            return Self::Trust;
+        if has_class("groupPolicyContainer") {
+            return Self::Gpo;
         }
         if has_class("foreignSecurityPrincipal") {
             return Self::ForeignSecurityPrincipal;
         }
-        if has_class("container") || has_class("builtinDomain") {
-            return Self::Container;
+        if has_class("trustedDomain") {
+            return Self::Trust;
         }
-        // ADCS types (for future expansion)
-        if has_class("pKICertificateTemplate") {
-            return Self::CertTemplate;
+
+        // Schema objects → skip (attributeSchema, classSchema)
+        if has_class("attributeSchema") || has_class("classSchema") {
+            return Self::Schema;
         }
-        if has_class("pKIEnrollmentService") {
-            return Self::EnterpriseCA;
-        }
+
+        // ADCS types (check DN path like RustHound)
         if has_class("certificationAuthority") {
-            if dn.to_uppercase().contains("CN=CERTIFICATION AUTHORITIES,") {
+            if dn_upper.contains("CN=CERTIFICATION AUTHORITIES,CN=PUBLIC KEY SERVICES,") {
                 return Self::RootCA;
             }
-            if dn.to_uppercase().contains("CN=AIA,") {
+            if dn_upper.contains("CN=AIA,CN=PUBLIC KEY SERVICES,") {
                 return Self::AIACA;
+            }
+            if dn_upper.contains("CN=NTAUTHCERTIFICATES,") {
+                return Self::NtAuthStore;
             }
             return Self::RootCA;
         }
-        // Sites
+        if has_class("pKIEnrollmentService")
+            && dn_upper.contains("CN=ENROLLMENT SERVICES,CN=PUBLIC KEY SERVICES,")
+        {
+            return Self::EnterpriseCA;
+        }
+        if has_class("pKICertificateTemplate")
+            && dn_upper.contains("CN=CERTIFICATE TEMPLATES,CN=PUBLIC KEY SERVICES,")
+        {
+            return Self::CertTemplate;
+        }
+        if has_class("msPKI-Enterprise-Oid")
+            && dn_upper.contains("CN=OID,CN=PUBLIC KEY SERVICES,")
+        {
+            return Self::IssuancePolicy;
+        }
+
+        // Sites (from Configuration NC)
         if has_class("site") {
             return Self::Site;
         }
-        if has_class("server") && dn.to_uppercase().contains("CN=SITES,") {
+        if has_class("server") && dn_upper.contains("CN=SITES,") {
             return Self::SiteServer;
         }
         if has_class("subnet") {
             return Self::SiteSubnet;
+        }
+
+        // Container types — only "pure" containers (objectClass ⊆ known structural classes)
+        // This filters out infrastructure objects that inherit from container
+        // (nTFRSSettings, ipsecBase, fileLinkTracking, connectionPoint, etc.)
+        if has_class("container") || has_class("builtinDomain")
+            || has_class("sitesContainer") || has_class("configuration")
+        {
+            let dominated = object_class.iter().all(|c| {
+                let cl = c.to_lowercase();
+                matches!(
+                    cl.as_str(),
+                    "top" | "container" | "builtindomain"
+                        | "configuration" | "sitescontainer"
+                )
+            });
+            if !dominated {
+                return Self::Unknown;
+            }
+            // Skip GUID-named children of CN=Operations,CN=ForestUpdates
+            if dn_upper.contains(",CN=OPERATIONS,CN=FORESTUPDATES,CN=CONFIGURATION,") {
+                let cn_end = dn_upper.find(',').unwrap_or(0);
+                let cn = &dn_upper[3..cn_end]; // strip "CN="
+                if cn.len() == 36 && cn.chars().filter(|c| *c == '-').count() == 4 {
+                    return Self::Unknown;
+                }
+            }
+            return Self::Container;
         }
 
         Self::Unknown

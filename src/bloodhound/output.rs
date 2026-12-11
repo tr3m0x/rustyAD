@@ -24,6 +24,12 @@ pub fn write_zip(results: &BhResults, output_path: &str) -> Result<()> {
     write_collection(&mut zip, &options, &format!("{}_{}_gpos.json", &now, "rustyad"), "gpos", &results.gpos)?;
     write_collection(&mut zip, &options, &format!("{}_{}_domains.json", &now, "rustyad"), "domains", &results.domains)?;
     write_collection(&mut zip, &options, &format!("{}_{}_containers.json", &now, "rustyad"), "containers", &results.containers)?;
+    if !results.sites.is_empty() {
+        write_collection(&mut zip, &options, &format!("{}_{}_sites.json", &now, "rustyad"), "sites", &results.sites)?;
+    }
+    if !results.siteservers.is_empty() {
+        write_collection(&mut zip, &options, &format!("{}_{}_siteservers.json", &now, "rustyad"), "siteservers", &results.siteservers)?;
+    }
 
     zip.finish()?;
     info!("BloodHound ZIP written to {}", output_path);
@@ -59,6 +65,12 @@ pub fn write_json_dir(results: &BhResults, output_dir: &str) -> Result<()> {
     write_json_file(output_dir, &format!("{}_{}_gpos.json", &now, "rustyad"), "gpos", &results.gpos)?;
     write_json_file(output_dir, &format!("{}_{}_domains.json", &now, "rustyad"), "domains", &results.domains)?;
     write_json_file(output_dir, &format!("{}_{}_containers.json", &now, "rustyad"), "containers", &results.containers)?;
+    if !results.sites.is_empty() {
+        write_json_file(output_dir, &format!("{}_{}_sites.json", &now, "rustyad"), "sites", &results.sites)?;
+    }
+    if !results.siteservers.is_empty() {
+        write_json_file(output_dir, &format!("{}_{}_siteservers.json", &now, "rustyad"), "siteservers", &results.siteservers)?;
+    }
 
     info!("BloodHound JSON files written to {}/", output_dir);
     Ok(())
