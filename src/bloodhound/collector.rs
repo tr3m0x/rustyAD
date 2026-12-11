@@ -632,15 +632,64 @@ impl<'a> BhCollector<'a> {
 
     fn add_synthetic_principals(&self, results: &mut BhResults) {
         let domain_upper = self.domain_fqdn.to_uppercase();
-        let synthetic_groups: &[(&str, &str)] = &[
-            ("S-1-1-0", "EVERYONE"),
-            ("S-1-5-4", "INTERACTIVE"),
-            ("S-1-5-9", "ENTERPRISE DOMAIN CONTROLLERS"),
-            ("S-1-5-11", "AUTHENTICATED USERS"),
-            ("S-1-5-15", "THIS ORGANIZATION"),
+        let ds = &self.domain_sid;
+        let domain_users_sid = format!("{}-513", ds);
+        let domain_computers_sid = format!("{}-515", ds);
+
+        // Collect DC computer SIDs for Enterprise Domain Controllers
+        let dc_sids: Vec<String> = results.computers.iter()
+            .filter(|c| {
+                c.properties.unconstraineddelegation.unwrap_or(false)
+                    && c.properties.operatingsystem.as_deref()
+                        .map(|os| os.to_lowercase().contains("server"))
+                        .unwrap_or(false)
+            })
+            .map(|c| c.object_identifier.clone())
+            .collect();
+
+        // Implicit membership groups: Everyone and Authenticated Users
+        // contain Domain Users (-513) and Domain Computers (-515)
+        let implicit_members = vec![
+            BhMember { object_identifier: domain_users_sid.clone(), object_type: Some("Group".into()) },
+            BhMember { object_identifier: domain_computers_sid.clone(), object_type: Some("Group".into()) },
         ];
-        for (sid, name) in synthetic_groups {
-            if results.groups.iter().any(|g| g.object_identifier == *sid) {
+
+        // Enterprise Domain Controllers: actual DC objects
+        let edc_members: Vec<BhMember> = dc_sids.iter().map(|s| BhMember {
+            object_identifier: s.clone(),
+            object_type: Some("Computer".into()),
+        }).collect();
+
+        // (SID, name, highvalue, members)
+        let synthetics: Vec<(&str, &str, bool, Vec<BhMember>)> = vec![
+            ("S-1-1-0", "EVERYONE", false, implicit_members.clone()),
+            ("S-1-5-4", "INTERACTIVE", false, Vec::new()),
+            ("S-1-5-9", "ENTERPRISE DOMAIN CONTROLLERS", false, edc_members),
+            ("S-1-5-11", "AUTHENTICATED USERS", false, implicit_members),
+            ("S-1-5-15", "THIS ORGANIZATION", false, Vec::new()),
+            ("S-1-5-32-544", "ADMINISTRATORS", true, Vec::new()),
+            ("S-1-5-32-548", "ACCOUNT OPERATORS", true, Vec::new()),
+            ("S-1-5-32-550", "PRINT OPERATORS", true, Vec::new()),
+            ("S-1-5-32-554", "PRE-WINDOWS 2000 COMPATIBLE ACCESS", false, Vec::new()),
+            ("S-1-5-32-557", "INCOMING FOREST TRUST BUILDERS", false, Vec::new()),
+            ("S-1-5-32-560", "WINDOWS AUTHORIZATION ACCESS GROUP", false, Vec::new()),
+            ("S-1-5-32-561", "TERMINAL SERVER LICENSE SERVERS", false, Vec::new()),
+        ];
+
+        for (sid, name, hv, members) in synthetics {
+            if results.groups.iter().any(|g| g.object_identifier == sid) {
+                // Already exists from LDAP — just add membership if missing
+                if let Some(g) = results.groups.iter_mut().find(|g| g.object_identifier == sid) {
+                    if !members.is_empty() {
+                        if let Some(ref mut existing) = g.members {
+                            for m in &members {
+                                if !existing.iter().any(|e| e.object_identifier == m.object_identifier) {
+                                    existing.push(m.clone());
+                                }
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             results.groups.push(BhObject {
@@ -649,13 +698,14 @@ impl<'a> BhCollector<'a> {
                     domain: Some(domain_upper.clone()),
                     name: Some(format!("{}@{}", name, domain_upper)),
                     domainsid: Some(self.domain_sid.clone()),
-                    highvalue: Some(false),
+                    highvalue: Some(hv),
                     ..Default::default()
                 },
-                members: Some(Vec::new()),
+                members: Some(members),
                 ..Default::default()
             });
         }
+
         // NT AUTHORITY as a synthetic user
         let nt_sid = "S-1-5-20";
         if !results.users.iter().any(|u| u.object_identifier == nt_sid) {
