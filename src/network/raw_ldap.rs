@@ -393,6 +393,59 @@ impl RawLdapClient {
         Ok((msg_id, children[1].clone()))
     }
 
+    /// Like recv_ldap but also returns response controls (element [2] tag 0xa0).
+    async fn recv_ldap_with_controls(&mut self) -> Result<(i32, BerElement, Vec<LdapControl>), String> {
+        let raw = if self.session_security.is_some() && !self.read_buf.is_empty() {
+            if let Ok((envelope, consumed)) = decode_element(&self.read_buf) {
+                let remaining = self.read_buf[consumed..].to_vec();
+                self.read_buf = remaining;
+                envelope
+            } else {
+                let raw = self.recv_raw().await?;
+                let (envelope, consumed) = decode_element(&raw)?;
+                if consumed < raw.len() {
+                    self.read_buf.extend_from_slice(&raw[consumed..]);
+                }
+                envelope
+            }
+        } else {
+            let raw = self.recv_raw().await?;
+            let (envelope, consumed) = decode_element(&raw)?;
+            if consumed < raw.len() {
+                self.read_buf.extend_from_slice(&raw[consumed..]);
+            }
+            envelope
+        };
+
+        let children = raw.children()?;
+        if children.len() < 2 {
+            return Err("Invalid LDAP message".into());
+        }
+        let msg_id = children[0].as_integer() as i32;
+        let mut controls = Vec::new();
+        // Controls are at children[2] with tag 0xa0
+        if children.len() > 2 && children[2].tag == 0xa0 {
+            if let Ok(ctrl_elems) = children[2].children() {
+                for ctrl_elem in &ctrl_elems {
+                    if let Ok(parts) = ctrl_elem.children() {
+                        let oid = if !parts.is_empty() { parts[0].as_string() } else { continue };
+                        let mut critical = false;
+                        let mut value = None;
+                        for p in parts.iter().skip(1) {
+                            if p.tag == 0x01 { // BOOLEAN
+                                critical = !p.data.is_empty() && p.data[0] != 0;
+                            } else if p.tag == 0x04 { // OCTET STRING
+                                value = Some(p.data.clone());
+                            }
+                        }
+                        controls.push(LdapControl { oid, critical, value });
+                    }
+                }
+            }
+        }
+        Ok((msg_id, children[1].clone(), controls))
+    }
+
     fn parse_ldap_result(elem: &BerElement) -> Result<(i64, String, String, Option<Vec<u8>>), String> {
         let children = elem.children()?;
         let result_code = if !children.is_empty() {
@@ -691,6 +744,108 @@ impl RawLdapClient {
             }
         }
         Ok(entries)
+    }
+
+    /// Paged search: returns all results across pages (RFC 2696).
+    /// `page_size` = entries per page (typically 999).
+    pub async fn paged_search(
+        &mut self,
+        base: &str,
+        scope: LdapScope,
+        filter: &str,
+        attrs: &[&str],
+        extra_controls: &[LdapControl],
+        page_size: i32,
+    ) -> Result<Vec<RawSearchEntry>, String> {
+        let paged_oid = "1.2.840.113556.1.4.319";
+        let mut all_entries = Vec::new();
+        let mut cookie: Vec<u8> = Vec::new();
+
+        loop {
+            // Build paged control value: SEQUENCE { size INTEGER, cookie OCTET STRING }
+            let paged_val = encode_sequence(&[
+                encode_integer(page_size as i64),
+                encode_octet_string(&cookie),
+            ]);
+            let paged_ctrl = LdapControl::new(paged_oid, true, Some(paged_val));
+
+            let mut controls = extra_controls.to_vec();
+            controls.push(paged_ctrl);
+
+            let filter_encoded = encode_ldap_filter(filter)?;
+            let attr_items: Vec<Vec<u8>> = attrs
+                .iter()
+                .map(|a| encode_octet_string(a.as_bytes()))
+                .collect();
+            let attrs_seq = encode_sequence(&attr_items);
+
+            let search_req = encode_tlv(
+                TAG_SEARCH_REQUEST,
+                &[
+                    encode_octet_string(base.as_bytes()),
+                    encode_enumerated(scope as i64),
+                    encode_enumerated(0),
+                    encode_integer(0),
+                    encode_integer(0),
+                    encode_boolean(false),
+                    filter_encoded,
+                    attrs_seq,
+                ]
+                .concat(),
+            );
+
+            self.send_ldap(search_req, Some(&controls)).await?;
+
+            let mut page_cookie = Vec::new();
+            loop {
+                let (_, resp, resp_controls) = self.recv_ldap_with_controls().await?;
+                match resp.tag {
+                    TAG_SEARCH_ENTRY => {
+                        let entry = self.parse_search_entry(&resp)?;
+                        all_entries.push(entry);
+                    }
+                    TAG_SEARCH_DONE => {
+                        let (rc, _, diag, _) = Self::parse_ldap_result(&resp)?;
+                        if rc != 0 {
+                            return Err(format!("Paged search failed: rc={} {}", rc, diag));
+                        }
+                        for ctrl in &resp_controls {
+                            if ctrl.oid == paged_oid {
+                                if let Some(ref val) = ctrl.value {
+                                    page_cookie = Self::extract_paged_cookie(val)?;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    TAG_SEARCH_REF => continue,
+                    _ => {
+                        return Err(format!("Unexpected tag: 0x{:02x}", resp.tag));
+                    }
+                }
+            }
+
+            if page_cookie.is_empty() {
+                break;
+            }
+            cookie = page_cookie;
+        }
+
+        Ok(all_entries)
+    }
+
+    fn extract_paged_cookie(val: &[u8]) -> Result<Vec<u8>, String> {
+        // val is an OCTET STRING wrapping a SEQUENCE { size INTEGER, cookie OCTET STRING }
+        let elems = decode_elements(val)?;
+        if elems.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let cookie = &elems[1].data;
+        if cookie.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Ok(cookie.clone())
+        }
     }
 
     fn parse_search_entry(&self, elem: &BerElement) -> Result<RawSearchEntry, String> {

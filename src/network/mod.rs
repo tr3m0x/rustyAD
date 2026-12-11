@@ -5,4 +5,4 @@ pub mod raw_ldap;
 mod ldap;
 
 pub use ldap::AdLdapClient;
-pub use raw_ldap::{LdapControl, LdapScope};
+pub use raw_ldap::{LdapControl, LdapScope, RawSearchEntry};

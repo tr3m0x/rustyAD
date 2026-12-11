@@ -337,6 +337,21 @@ impl AdLdapClient {
             .map_err(|e| RustyAdError::Generic(e))
     }
 
+    pub async fn paged_search(
+        &mut self,
+        base: &str,
+        filter: &str,
+        scope: LdapScope,
+        attrs: Vec<&str>,
+        extra_controls: Vec<LdapControl>,
+        page_size: i32,
+    ) -> Result<Vec<RawSearchEntry>> {
+        self.raw
+            .paged_search(base, scope, filter, &attrs, &extra_controls, page_size)
+            .await
+            .map_err(|e| RustyAdError::Generic(e))
+    }
+
     // ── Modify operations ───────────────────────────────────────────
 
     pub async fn modify_replace(

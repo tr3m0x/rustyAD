@@ -81,6 +81,15 @@ pub enum GetCommand {
         #[arg(long, default_value_t = false)]
         detail: bool,
     },
+    /// Collect BloodHound-compatible data (users, groups, computers, ACLs, etc.)
+    Bloodhound {
+        /// Output ZIP file path (default: <timestamp>_rustyad.zip)
+        #[arg(short, long)]
+        output: Option<String>,
+        /// Output as separate JSON files in a directory instead of ZIP
+        #[arg(long, default_value_t = false)]
+        json_dir: bool,
+    },
 }
 
 pub async fn run(cmd: &GetCommand, conn: &mut ConnectionHandler) -> anyhow::Result<()> {
@@ -109,6 +118,9 @@ pub async fn run(cmd: &GetCommand, conn: &mut ConnectionHandler) -> anyhow::Resu
             right,
             detail,
         } => writable(conn, otype, right, *detail).await,
+        GetCommand::Bloodhound { output, json_dir } => {
+            bloodhound_collect(conn, output.as_deref(), *json_dir).await
+        }
     }
 }
 
@@ -735,4 +747,32 @@ fn format_attribute(key: &str, values: &[String], raw: bool) -> String {
         }
         _ => values.join("; "),
     }
+}
+
+async fn bloodhound_collect(
+    conn: &mut ConnectionHandler,
+    output: Option<&str>,
+    json_dir: bool,
+) -> anyhow::Result<()> {
+    use crate::bloodhound::collector::BhCollector;
+    use crate::bloodhound::output;
+
+    let ldap = conn.ldap().await?;
+    let mut collector = BhCollector::new(ldap).await?;
+    let results = collector.collect().await?;
+
+    if json_dir {
+        let dir = output.unwrap_or("bloodhound_output");
+        output::write_json_dir(&results, dir)?;
+        println!("BloodHound JSON files written to {}/", dir);
+    } else {
+        let default_name = format!(
+            "{}_rustyad.zip",
+            chrono::Local::now().format("%Y%m%d%H%M%S")
+        );
+        let path = output.unwrap_or(&default_name);
+        output::write_zip(&results, path)?;
+        println!("BloodHound ZIP written to {}", path);
+    }
+    Ok(())
 }

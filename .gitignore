@@ -3,3 +3,4 @@
 *_cert.pem
 *_priv.pem
 *.ccache
+*.zip

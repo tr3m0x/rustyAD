@@ -1,0 +1,617 @@
+use crate::bloodhound::acl::{AclContext, parse_sd_to_aces};
+use crate::bloodhound::types::*;
+use crate::formatters::ldap_types::Sid;
+use crate::network::{AdLdapClient, LdapControl, LdapScope, RawSearchEntry};
+use crate::network::ber;
+use anyhow::Result;
+use std::collections::HashMap;
+use tracing::info;
+
+const PAGE_SIZE: i32 = 999;
+
+// SD_FLAGS: OWNER (1) + GROUP (2) + DACL (4) = 7, matching bloodyAD
+fn sd_flags_control() -> LdapControl {
+    let value = ber::encode_sequence(&[ber::encode_integer(7)]);
+    LdapControl::new("1.2.840.113556.1.4.801", true, Some(value))
+}
+
+// SHOW_DELETED control
+fn show_deleted_control() -> LdapControl {
+    LdapControl::new("1.2.840.113556.1.4.417", true, None)
+}
+
+pub struct BhCollector<'a> {
+    ldap: &'a mut AdLdapClient,
+    domain_nc: String,
+    domain_fqdn: String,
+    domain_sid: String,
+    // Caches
+    dn_to_sid: HashMap<String, String>,
+    dn_to_type: HashMap<String, String>,
+    sid_to_type: HashMap<String, String>,
+}
+
+impl<'a> BhCollector<'a> {
+    pub async fn new(ldap: &'a mut AdLdapClient) -> Result<BhCollector<'a>> {
+        let domain_nc = ldap.domain_nc.clone();
+        let domain_fqdn = ldap.domain_name.clone();
+
+        // Get the domain SID from the domain object
+        let domain_entries: Vec<RawSearchEntry> = ldap
+            .search(
+                &domain_nc,
+                "(objectClass=domain)",
+                LdapScope::Base,
+                vec!["objectSid"],
+            )
+            .await?;
+
+        let domain_sid = domain_entries
+            .first()
+            .and_then(|e| e.bin_attrs.get("objectSid"))
+            .and_then(|v| v.first())
+            .and_then(|b| Sid::from_bytes(b).ok())
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+
+        info!("BloodHound collection: domain={}, sid={}", domain_fqdn, domain_sid);
+
+        Ok(BhCollector {
+            ldap,
+            domain_nc,
+            domain_fqdn,
+            domain_sid,
+            dn_to_sid: HashMap::new(),
+            dn_to_type: HashMap::new(),
+            sid_to_type: HashMap::new(),
+        })
+    }
+
+    pub async fn collect(&mut self) -> Result<BhResults> {
+        info!("Collecting all AD objects...");
+
+        let attrs = vec![
+            "*",
+            "nTSecurityDescriptor",
+            "msDS-User-Account-Control-Computed",
+        ];
+
+        let controls = vec![sd_flags_control(), show_deleted_control()];
+
+        let entries: Vec<RawSearchEntry> = self.ldap
+            .paged_search(
+                &self.domain_nc,
+                "(objectClass=*)",
+                LdapScope::Subtree,
+                attrs,
+                controls,
+                PAGE_SIZE,
+            )
+            .await?;
+
+        info!("Collected {} raw entries", entries.len());
+
+        // Phase 1: classify and build caches
+        let mut classified: Vec<(AdObjectType, RawSearchEntry)> = Vec::new();
+        for entry in entries {
+            let obj_type = classify_entry(&entry);
+            self.cache_entry(&entry, &obj_type);
+            classified.push((obj_type, entry));
+        }
+
+        info!("Cache: {} DN→SID, {} SID→type", self.dn_to_sid.len(), self.sid_to_type.len());
+
+        // Phase 2: build BH objects
+        let acl_ctx = AclContext {
+            domain_sid: self.domain_sid.clone(),
+            sid_type_cache: self.sid_to_type.clone(),
+        };
+
+        let mut results = BhResults::default();
+
+        for (obj_type, entry) in &classified {
+            let bh_obj = self.build_bh_object(entry, obj_type, &acl_ctx);
+            match obj_type {
+                AdObjectType::User => results.users.push(bh_obj),
+                AdObjectType::Computer => results.computers.push(bh_obj),
+                AdObjectType::Group => results.groups.push(bh_obj),
+                AdObjectType::Ou => results.ous.push(bh_obj),
+                AdObjectType::Gpo => results.gpos.push(bh_obj),
+                AdObjectType::Domain => results.domains.push(bh_obj),
+                AdObjectType::Container | AdObjectType::ForeignSecurityPrincipal => {
+                    results.containers.push(bh_obj);
+                }
+                AdObjectType::Trust => results.domains.push(bh_obj),
+                // Future ADCS types
+                AdObjectType::CertTemplate => results.cert_templates.push(bh_obj),
+                AdObjectType::EnterpriseCA => results.enterprise_cas.push(bh_obj),
+                AdObjectType::RootCA => results.root_cas.push(bh_obj),
+                _ => {}
+            }
+        }
+
+        // Phase 3: resolve group members
+        for (_, entry) in &classified {
+            self.resolve_group_members(entry, &mut results);
+        }
+
+        // Phase 4: resolve container child objects
+        for (obj_type, entry) in &classified {
+            self.resolve_contained_by(entry, obj_type, &mut results);
+        }
+
+        info!(
+            "BH output: {} users, {} computers, {} groups, {} OUs, {} GPOs, {} domains, {} containers",
+            results.users.len(),
+            results.computers.len(),
+            results.groups.len(),
+            results.ous.len(),
+            results.gpos.len(),
+            results.domains.len(),
+            results.containers.len(),
+        );
+
+        Ok(results)
+    }
+
+    fn cache_entry(&mut self, entry: &RawSearchEntry, obj_type: &AdObjectType) {
+        let dn = entry.dn.to_uppercase();
+        let bh_type = obj_type.bh_label().to_string();
+
+        // SID-bearing objects
+        if let Some(sid_bytes) = entry.bin_attrs.get("objectSid").and_then(|v| v.first()) {
+            if let Ok(sid) = Sid::from_bytes(sid_bytes) {
+                let sid_str = sid.to_string();
+                self.dn_to_sid.insert(dn.clone(), sid_str.clone());
+                self.sid_to_type.insert(sid_str, bh_type.clone());
+            }
+        }
+
+        // Non-SID objects use objectGUID
+        if !self.dn_to_sid.contains_key(&dn) {
+            if let Some(guid) = entry.attrs.get("objectGUID").and_then(|v| v.first()) {
+                self.dn_to_sid.insert(dn.clone(), guid.clone());
+            }
+        }
+
+        self.dn_to_type.insert(dn, bh_type);
+    }
+
+    fn build_bh_object(
+        &self,
+        entry: &RawSearchEntry,
+        obj_type: &AdObjectType,
+        acl_ctx: &AclContext,
+    ) -> BhObject {
+        let get = |name: &str| -> Option<String> {
+            entry.attrs.get(name).and_then(|v| v.first()).cloned()
+        };
+        let get_all = |name: &str| -> Vec<String> {
+            entry.attrs.get(name).cloned().unwrap_or_default()
+        };
+
+        let dn = &entry.dn;
+        let entry_type_label = obj_type.bh_label();
+        let domain_upper = self.domain_fqdn.to_uppercase();
+
+        // Object identifier: SID for security principals, objectGUID for others
+        let object_id = entry
+            .bin_attrs
+            .get("objectSid")
+            .and_then(|v| v.first())
+            .and_then(|b| Sid::from_bytes(b).ok())
+            .map(|s| s.to_string())
+            .or_else(|| get("objectGUID"))
+            .unwrap_or_default();
+
+        // Build principal name
+        let sam = get("sAMAccountName").unwrap_or_default();
+        let name = match obj_type {
+            AdObjectType::Computer => {
+                let short = sam.trim_end_matches('$');
+                format!("{}.{}", short, domain_upper)
+            }
+            AdObjectType::Gpo => {
+                get("displayName")
+                    .map(|n| format!("{}@{}", n.to_uppercase(), domain_upper))
+                    .unwrap_or_default()
+            }
+            AdObjectType::Ou | AdObjectType::Container => {
+                let cn = get("name").unwrap_or_default();
+                format!("{}@{}", cn.to_uppercase(), domain_upper)
+            }
+            AdObjectType::Domain => domain_upper.clone(),
+            _ => format!("{}@{}", sam.to_uppercase(), domain_upper),
+        };
+
+        // UAC parsing
+        let uac: u32 = get("userAccountControl")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let enabled = uac & 0x0002 == 0; // !ACCOUNTDISABLE
+        let unconstrained = uac & 0x80000 != 0; // TRUSTED_FOR_DELEGATION
+        let pwd_not_reqd = uac & 0x0020 != 0; // PASSWD_NOTREQD
+        let dont_req_preauth = uac & 0x400000 != 0; // DONT_REQ_PREAUTH
+        let sensitive = uac & 0x100000 != 0; // NOT_DELEGATED
+        let trusted_to_auth = uac & 0x1000000 != 0; // TRUSTED_TO_AUTH_FOR_DELEGATION
+
+        // Admin count
+        let admin_count: bool = get("adminCount")
+            .and_then(|v| v.parse::<i32>().ok())
+            .map(|v| v != 0)
+            .unwrap_or(false);
+
+        // Timestamps (Windows FILETIME to epoch seconds)
+        let filetime_to_epoch = |name: &str| -> Option<i64> {
+            get(name)
+                .and_then(|v| v.parse::<i64>().ok())
+                .filter(|&v| v > 0 && v < 0x7FFF_FFFF_FFFF_FFFF)
+                .map(|v| (v / 10_000_000) - 11_644_473_600)
+        };
+
+        // whencreated is LDAP GeneralizedTime "20060102150405.0Z" → epoch
+        let when_created = get("whenCreated").and_then(|v| parse_ldap_time(&v));
+
+        // SPN list
+        let spns = get_all("servicePrincipalName");
+        let has_spn = !spns.is_empty();
+
+        // objectClass
+        let obj_classes = get_all("objectClass");
+        let is_gmsa = obj_classes.iter().any(|c| c.eq_ignore_ascii_case("msDS-GroupManagedServiceAccount"));
+        let is_msa = obj_classes.iter().any(|c| c.eq_ignore_ascii_case("msDS-ManagedServiceAccount"));
+
+        // OS
+        let os = get("operatingSystem");
+
+        // LAPS
+        let has_laps = entry.attrs.contains_key("ms-Mcs-AdmPwdExpirationTime")
+            || entry.attrs.contains_key("msLAPS-PasswordExpirationTime");
+
+        // ACL
+        let (aces, acl_protected) = entry
+            .bin_attrs
+            .get("nTSecurityDescriptor")
+            .and_then(|v| v.first())
+            .map(|sd| parse_sd_to_aces(sd, entry_type_label, has_laps, acl_ctx))
+            .unwrap_or((Vec::new(), false));
+
+        // Primary group SID
+        let primary_group_sid = get("primaryGroupID")
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(|rid| {
+                let mut parts: Vec<&str> = self.domain_sid.split('-').collect();
+                parts.pop();
+                format!("{}-{}", parts.join("-"), rid)
+            });
+
+        // ContainedBy (parent)
+        let contained_by = self.resolve_parent(dn);
+
+        // GPO gPCFileSysPath
+        let gpc_path = get("gPCFileSysPath");
+
+        // OU blocksinheritance via gPOptions
+        let blocks = get("gPOptions")
+            .and_then(|v| v.parse::<i32>().ok())
+            .map(|v| v & 1 != 0);
+
+        // High-value detection
+        let high_value = is_high_value(&object_id, obj_type, &self.domain_sid);
+
+        // SID history
+        let sid_history: Vec<String> = entry
+            .bin_attrs
+            .get("sIDHistory")
+            .map(|vals| {
+                vals.iter()
+                    .filter_map(|b| Sid::from_bytes(b).ok())
+                    .map(|s| s.to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // Allowed to delegate
+        let allowed_to_delegate: Vec<String> = get_all("msDS-AllowedToDelegateTo");
+
+        // Description
+        let description = get("description");
+
+        // Functional level for domain
+        let func_level = get("msDS-Behavior-Version").map(|v| {
+            match v.as_str() {
+                "0" => "2000 Mixed/Native".into(),
+                "1" => "2003 Interim".into(),
+                "2" => "2003".into(),
+                "3" => "2008".into(),
+                "4" => "2008 R2".into(),
+                "5" => "2012".into(),
+                "6" => "2012 R2".into(),
+                "7" => "2016".into(),
+                "8" => "2019".into(),
+                "9" => "2022".into(),
+                "10" => "2025".into(),
+                _ => format!("Unknown ({})", v),
+            }
+        });
+
+        // Build properties
+        let properties = BhProperties {
+            domain: Some(domain_upper.clone()),
+            name: Some(name),
+            distinguishedname: Some(dn.clone()),
+            domainsid: Some(self.domain_sid.clone()),
+            description,
+            whencreated: when_created,
+            highvalue: Some(high_value),
+            samaccountname: Some(sam),
+            displayname: get("displayName"),
+            email: get("mail"),
+            title: get("title"),
+            enabled: Some(enabled),
+            admincount: Some(admin_count),
+            lastlogon: filetime_to_epoch("lastLogon"),
+            lastlogontimestamp: filetime_to_epoch("lastLogonTimestamp"),
+            pwdlastset: filetime_to_epoch("pwdLastSet"),
+            serviceprincipalnames: if !spns.is_empty() { Some(spns) } else { None },
+            hasspn: Some(has_spn),
+            unconstraineddelegation: Some(unconstrained),
+            passwordnotreqd: Some(pwd_not_reqd),
+            dontreqpreauth: Some(dont_req_preauth),
+            sensitive: Some(sensitive),
+            trustedtoauth: Some(trusted_to_auth),
+            sidhistory: if !sid_history.is_empty() { Some(sid_history.clone()) } else { None },
+            allowedtodelegate: if !allowed_to_delegate.is_empty() { Some(allowed_to_delegate.clone()) } else { None },
+            gmsa: if is_gmsa { Some(true) } else { None },
+            msa: if is_msa { Some(true) } else { None },
+            operatingsystem: os,
+            has_laps: Some(has_laps),
+            functionallevel: func_level,
+            gpc_path,
+            blocksinheritance: blocks,
+            ..Default::default()
+        };
+
+        BhObject {
+            object_identifier: object_id.clone(),
+            is_deleted: get("isDeleted").map(|v| v.eq_ignore_ascii_case("true")).unwrap_or(false),
+            is_acl_protected: acl_protected,
+            properties,
+            aces,
+            contained_by,
+            primary_group_sid,
+            has_sid_history: if !sid_history.is_empty() {
+                Some(sid_history.iter().map(|s| BhMember {
+                    object_identifier: s.clone(),
+                    object_type: Some("Base".into()),
+                }).collect())
+            } else { None },
+            allowed_to_delegate: if !allowed_to_delegate.is_empty() {
+                Some(allowed_to_delegate.iter().map(|spn| BhMember {
+                    object_identifier: spn.clone(),
+                    object_type: Some("Computer".into()),
+                }).collect())
+            } else { None },
+            domain_sid: Some(self.domain_sid.clone()),
+            unconstrained_delegation: Some(unconstrained),
+            members: if *obj_type == AdObjectType::Group { Some(Vec::new()) } else { None },
+            child_objects: if matches!(obj_type, AdObjectType::Ou | AdObjectType::Container | AdObjectType::Domain) {
+                Some(Vec::new())
+            } else { None },
+            links: if matches!(obj_type, AdObjectType::Ou | AdObjectType::Domain) {
+                Some(self.parse_gplink(get_first_attr(entry, "gPLink")))
+            } else { None },
+            trusts: if *obj_type == AdObjectType::Domain { Some(Vec::new()) } else { None },
+            ..Default::default()
+        }
+    }
+
+    fn resolve_group_members(&self, entry: &RawSearchEntry, results: &mut BhResults) {
+        let obj_classes = entry.attrs.get("objectClass").cloned().unwrap_or_default();
+        if !obj_classes.iter().any(|c| c.eq_ignore_ascii_case("group")) {
+            return;
+        }
+
+        let members_dns = entry.attrs.get("member").cloned().unwrap_or_default();
+        if members_dns.is_empty() {
+            return;
+        }
+
+        let group_sid = entry
+            .bin_attrs
+            .get("objectSid")
+            .and_then(|v| v.first())
+            .and_then(|b| Sid::from_bytes(b).ok())
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+
+        if let Some(group) = results.groups.iter_mut().find(|g| g.object_identifier == group_sid) {
+            let mut member_list = Vec::new();
+            for member_dn in &members_dns {
+                let dn_upper = member_dn.to_uppercase();
+                let member_sid = self.dn_to_sid.get(&dn_upper).cloned().unwrap_or(dn_upper.clone());
+                let member_type = self.dn_to_type.get(&dn_upper).cloned().unwrap_or("Base".into());
+                member_list.push(BhMember {
+                    object_identifier: member_sid,
+                    object_type: Some(member_type),
+                });
+            }
+            group.members = Some(member_list);
+        }
+    }
+
+    fn resolve_contained_by(&self, entry: &RawSearchEntry, _obj_type: &AdObjectType, results: &mut BhResults) {
+        let dn = entry.dn.to_uppercase();
+        let parent = self.get_parent_dn(&dn);
+        if parent.is_empty() {
+            return;
+        }
+
+        let parent_sid = self.dn_to_sid.get(&parent).cloned().unwrap_or_default();
+        let parent_type = self.dn_to_type.get(&parent).cloned().unwrap_or("Base".into());
+        if parent_sid.is_empty() {
+            return;
+        }
+
+        // Find the parent in results and add this as a child
+        let child_sid = self.dn_to_sid.get(&dn).cloned().unwrap_or_default();
+        if child_sid.is_empty() {
+            return;
+        }
+        let child_type = self.dn_to_type.get(&dn).cloned().unwrap_or("Base".into());
+        let child_member = BhMember {
+            object_identifier: child_sid,
+            object_type: Some(child_type),
+        };
+
+        // Add to parent's child_objects
+        for collection in [
+            &mut results.domains,
+            &mut results.ous,
+            &mut results.containers,
+        ] {
+            if let Some(parent_obj) = collection.iter_mut().find(|o| o.object_identifier == parent_sid) {
+                if let Some(ref mut children) = parent_obj.child_objects {
+                    children.push(child_member);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn resolve_parent(&self, dn: &str) -> Option<BhMember> {
+        let dn_upper = dn.to_uppercase();
+        let parent = self.get_parent_dn(&dn_upper);
+        if parent.is_empty() {
+            return None;
+        }
+        let parent_sid = self.dn_to_sid.get(&parent)?;
+        let parent_type = self.dn_to_type.get(&parent).cloned().unwrap_or("Base".into());
+        Some(BhMember {
+            object_identifier: parent_sid.clone(),
+            object_type: Some(parent_type),
+        })
+    }
+
+    fn get_parent_dn(&self, dn: &str) -> String {
+        // Skip first component (CN=..., or OU=...,)
+        if let Some(idx) = dn.find(',') {
+            dn[idx + 1..].to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    fn parse_gplink(&self, gplink: Option<&str>) -> Vec<BhGpLink> {
+        let gplink = match gplink {
+            Some(v) if !v.is_empty() => v,
+            _ => return Vec::new(),
+        };
+
+        // Format: [LDAP://cn={GUID},cn=policies,...;0][LDAP://...;2]
+        let mut links = Vec::new();
+        for part in gplink.split(']') {
+            let part = part.trim_start_matches('[');
+            if part.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = part.splitn(2, ';').collect();
+            if parts.len() != 2 {
+                continue;
+            }
+            let dn = parts[0]
+                .trim_start_matches("LDAP://")
+                .trim_start_matches("ldap://")
+                .to_uppercase();
+            let enforced = parts[1].parse::<i32>().unwrap_or(0) & 2 != 0;
+
+            // Resolve GPO DN to SID (objectGUID)
+            let gpo_id = self.dn_to_sid.get(&dn).cloned().unwrap_or(dn);
+            links.push(BhGpLink {
+                is_enforced: enforced,
+                guid: gpo_id,
+            });
+        }
+        links
+    }
+}
+
+// ── Results container ─────────────────────────────────────────────
+
+#[derive(Default)]
+pub struct BhResults {
+    pub users: Vec<BhObject>,
+    pub computers: Vec<BhObject>,
+    pub groups: Vec<BhObject>,
+    pub ous: Vec<BhObject>,
+    pub gpos: Vec<BhObject>,
+    pub domains: Vec<BhObject>,
+    pub containers: Vec<BhObject>,
+    // Future ADCS
+    pub cert_templates: Vec<BhObject>,
+    pub enterprise_cas: Vec<BhObject>,
+    pub root_cas: Vec<BhObject>,
+}
+
+// ── Helpers ───────────────────────────────────────────────────────
+
+fn classify_entry(entry: &RawSearchEntry) -> AdObjectType {
+    let sat = entry
+        .attrs
+        .get("sAMAccountType")
+        .and_then(|v| v.first())
+        .and_then(|v| v.parse::<i64>().ok());
+    let classes = entry.attrs.get("objectClass").cloned().unwrap_or_default();
+    AdObjectType::classify(sat, &classes, &entry.dn)
+}
+
+fn get_first_attr<'e>(entry: &'e RawSearchEntry, name: &str) -> Option<&'e str> {
+    entry.attrs.get(name).and_then(|v| v.first()).map(|s| s.as_str())
+}
+
+fn parse_ldap_time(s: &str) -> Option<i64> {
+    // "20060102150405.0Z" → epoch
+    if s.len() < 14 {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: i64 = s[4..6].parse().ok()?;
+    let day: i64 = s[6..8].parse().ok()?;
+    let hour: i64 = s[8..10].parse().ok()?;
+    let min: i64 = s[10..12].parse().ok()?;
+    let sec: i64 = s[12..14].parse().ok()?;
+
+    // Rough epoch calculation (not accounting for leap seconds etc.)
+    fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+        let y = if m <= 2 { y - 1 } else { y };
+        let era = y / 400;
+        let yoe = y - era * 400;
+        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146097 + doe - 719468
+    }
+
+    let days = days_from_civil(year, month, day);
+    Some(days * 86400 + hour * 3600 + min * 60 + sec)
+}
+
+fn is_high_value(sid: &str, obj_type: &AdObjectType, domain_sid: &str) -> bool {
+    // Well-known high-value groups/accounts
+    let high_value_rids = [500, 502, 512, 516, 518, 519, 526, 527];
+
+    if sid.starts_with(domain_sid) {
+        if let Some(rid_str) = sid.rsplit('-').next() {
+            if let Ok(rid) = rid_str.parse::<u32>() {
+                if high_value_rids.contains(&rid) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Built-in high-value groups
+    matches!(sid,
+        "S-1-5-32-544" | "S-1-5-32-548" | "S-1-5-32-549" |
+        "S-1-5-32-550" | "S-1-5-32-551"
+    )
+}

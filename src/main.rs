@@ -1,5 +1,6 @@
 #![allow(dead_code, unused_variables)]
 
+mod bloodhound;
 mod commands;
 mod config;
 mod connection;
